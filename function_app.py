@@ -40,3 +40,18 @@ def read(req: func.HttpRequest) -> func.HttpResponse:
 @app.route(route="attachments", methods=["POST"])
 def attachments(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "attachments")
+
+
+@app.route(route="policy", methods=["POST"])
+def policy(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "policy")
+
+
+@app.route(route="prepare_exception", methods=["POST"])
+def prepare_exception(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "prepare_exception")
+
+
+@app.route(route="exception_status", methods=["POST"])
+def exception_status(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "exception_status")

@@ -15,6 +15,19 @@ from .sanitizer import REDACTED, WITHHELD_NOTE, Verdict, assess, fold, normalize
 from .text import neutralize_markup, trim_thread
 
 
+def received(msg: Message) -> datetime | None:
+    if not msg.date:
+        return None
+    try:
+        try:
+            stamp = datetime.fromisoformat(msg.date)
+        except ValueError:
+            stamp = parsedate_to_datetime(msg.date)
+        return stamp.astimezone(timezone.utc) if stamp.tzinfo else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 @dataclass(frozen=True)
 class Policy:
     attachments: bool = False
@@ -48,16 +61,10 @@ class Policy:
             if len(addresses) != 1 or addresses[0][1].casefold() not in {s.casefold() for s in self.senders}:
                 return False
         if self.max_age_days:
-            if not msg.date:
+            stamp = received(msg)
+            if not stamp:
                 return False
-            try:
-                try:
-                    stamp = datetime.fromisoformat(msg.date)
-                except ValueError:
-                    stamp = parsedate_to_datetime(msg.date)
-                age = datetime.now(timezone.utc) - stamp
-            except (ValueError, TypeError, OverflowError):
-                return False
+            age = datetime.now(timezone.utc) - stamp
             if not timedelta() <= age <= timedelta(days=self.max_age_days):
                 return False
         return True
@@ -229,6 +236,9 @@ class Guard:
     def read(self, message_id: str, max_chars: int = 20_000) -> dict:
         limit = _limit(max_chars, 500, self.policy.max_chars)
         msg = self.provider.get(_id(message_id))
+        return self.read_result(msg, limit)
+
+    def read_result(self, msg: Message, limit: int) -> dict:
         summary, body, count = self._release(msg)
         if body is None:
             return dict(summary, body=None, note=WITHHELD_NOTE)

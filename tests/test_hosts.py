@@ -84,7 +84,10 @@ class Hosts(unittest.TestCase):
             self.assertEqual(function_app.search(request("other")).status_code, 403)
             self.assertEqual(function_app.search(request(provider="other")).status_code, 403)
             self.configure.assert_not_called()
-            for route, body in [(function_app.search, b"{}"), (function_app.sync, b"{}"), (function_app.read, b'{"message_id":"abc"}'),
+            for route in (function_app.prepare_exception, function_app.exception_status, function_app.policy):
+                self.assertEqual(route(request("other")).status_code, 403)
+                self.assertEqual(route(request(provider="google")).status_code, 403)
+            for route, body in [(function_app.policy, b"{}"), (function_app.search, b"{}"), (function_app.sync, b"{}"), (function_app.read, b'{"message_id":"abc"}'),
                                 (function_app.attachments, b'{"message_id":"abc"}')]:
                 response = route(request(body=body))
                 self.assertEqual(response.status_code, 200)
@@ -120,14 +123,17 @@ class Hosts(unittest.TestCase):
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 tools = (await session.list_tools()).tools
-                self.assertEqual({tool.name for tool in tools}, {"mail_search", "mail_sync", "mail_read", "mail_download_attachments"})
+                self.assertEqual({tool.name for tool in tools}, {"mail_search", "mail_sync", "mail_read",
+                                                               "mail_download_attachments", "mail_policy"})
                 for tool in tools:
-                    args = {} if tool.name in {"mail_search", "mail_sync"} else {"message_id": "abc"}
+                    args = {} if tool.name in {"mail_search", "mail_sync", "mail_policy"} else {"message_id": "abc"}
                     result = await session.call_tool(tool.name, args)
                     self.assertFalse(result.is_error, str(result.content))
                     payload = json.loads(result.content[0].text)
                     self.assertNotIn("private", str(payload))
-                    if tool.name == "mail_sync":
+                    if tool.name == "mail_policy":
+                        self.assertFalse(payload["exceptions"]["enabled"])
+                    elif tool.name == "mail_sync":
                         self.assertTrue(payload["next_cursor"])
                         self.assertFalse(payload["has_more"])
                     elif tool.name == "mail_search":

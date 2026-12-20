@@ -321,7 +321,8 @@ class ImapBackend:
             more = any(last < upper for _, last, upper in positions.values())
             return SyncPage(messages, dict(provider="imap", positions=positions, pending=more), more)
 
-    def search(self, query: str, wanted: int, page_token: str) -> SearchPage:
+    def search(self, query: str, wanted: int, page_token: str, *,
+               utc_window: tuple[datetime, datetime] | None = None) -> SearchPage:
         terms = parse_query(query)
         if page_token and not re.fullmatch(r"\d{1,7}", page_token):
             raise UserError()
@@ -334,6 +335,8 @@ class ImapBackend:
                 uids = sorted(_matches(client, terms), reverse=True)
                 total += len(uids)
                 for info in _info(client, uids[:offset + wanted]):
+                    if utc_window and not utc_window[0] <= info[0] < utc_window[1]:
+                        continue
                     candidates.append((info, folder, generation))
             candidates.sort(reverse=True)
             current, used = None, 0

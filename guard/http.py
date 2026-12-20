@@ -2,13 +2,19 @@
 
 import json
 import logging
+import time
 
+from . import exceptions
+from .approval import Busy, SlowDown, Unavailable
 from .model import NotFound, StaleCursor, SyncUnavailable, UserError
 from .quota import Exceeded, configured_quota
-from .service import configured
+from .service import Policy, configured
 
 MAX_REQUEST = 16 * 1024
 ROUTES = {
+    "policy": set(),
+    "prepare_exception": {"start_date", "end_date", "subject", "max_results"},
+    "exception_status": {"request_id"},
     "sync": {"cursor", "max_results"},
     "search": {"query", "max_results", "page_token"},
     "read": {"message_id", "max_chars"},
@@ -16,8 +22,9 @@ ROUTES = {
 }
 
 
-def dispatch(operation: str, raw: bytes, *, caller: str | None = None) -> tuple[int, dict]:
-    if operation not in ROUTES:
+def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
+    historical = operation in ("prepare_exception", "exception_status")
+    if operation not in ROUTES or (historical and not exceptions.enabled()):
         return 404, {"error": "Unknown operation."}
     if len(raw) > MAX_REQUEST:
         return 413, {"error": "Request too large."}
@@ -29,6 +36,11 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None) -> tuple[
             raise ValueError()
     except (ValueError, RecursionError):
         return 400, {"error": "Invalid JSON request."}
+    if operation == "policy":
+        try:
+            return 200, exceptions.describe(Policy.from_env())
+        except (KeyError, ValueError):
+            return 503, {"error": "Policy unavailable."}
     try:
         quota = configured_quota(caller)
         if quota:
@@ -38,9 +50,29 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None) -> tuple[
     except Exception:
         logging.error("Quota unavailable")
         return 503, {"error": "Quota unavailable."}
+    expires = None
     try:
         service = configured()
-        result = getattr(service, operation)(**args)
+        if historical:
+            result, expires = exceptions.handle(service, operation, args, caller, local_id)
+        else:
+            if exceptions.enabled():
+                exceptions.check_limits(service.policy, operation, args)
+            result = getattr(service, operation)(**args)
+            if exceptions.enabled():
+                if operation == "read" and result.get("security_category") == "restricted":
+                    raise exceptions.PolicyError("Message outside policy. Check the age window and access restrictions.")
+                if operation == "search" and service.policy.max_age_days:
+                    result["scope_note"] = ("Results are limited to the last "
+                                            f"{service.policy.max_age_days} days. Older mail is excluded.")
+    except exceptions.PolicyError as exc:
+        return 422, {"error": str(exc)}
+    except Busy:
+        return 409, {"error": "Another request is active. Wait for it to finish."}
+    except SlowDown:
+        return 429, {"error": "Request rate limited. Wait before retrying."}
+    except Unavailable:
+        return 404, {"error": "Request unavailable. No access granted."}
     except UserError:
         return 400, {"error": "Invalid operation arguments."}
     except StaleCursor:
@@ -54,10 +86,12 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None) -> tuple[
         return 502, {"error": "Mail service unavailable."}
     if quota:
         try:
-            quota.charge(messages=result.get("count", 1), bytes=len(json.dumps(result).encode()))
+            quota.charge(messages=result.get("count", 0 if historical else 1), bytes=len(json.dumps(result).encode()))
         except Exceeded:
             return 429, {"error": "Daily limit reached."}
         except Exception:
             logging.error("Quota unavailable")
             return 503, {"error": "Quota unavailable."}
+    if expires is not None and time.time() >= expires:
+        return 200, {"status": "expired"}
     return 200, result

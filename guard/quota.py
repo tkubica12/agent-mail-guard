@@ -1,4 +1,4 @@
-"""Daily UTC counters only. Do not persist mail, requests, cursors or identities."""
+"""Daily UTC counters and atomic JSON stores. Keep approval storage separate."""
 
 import hashlib
 import json
@@ -42,13 +42,17 @@ class SQLiteStore:
         self.path = path
 
     def add(self, key, delta, limits):
+        self.update(key, lambda current: _increment(current, delta, limits), dict.fromkeys(FIELDS, 0))
+
+    def update(self, key, change, initial):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS quotas (key TEXT PRIMARY KEY, counters TEXT NOT NULL)")
             row = db.execute("SELECT counters FROM quotas WHERE key = ?", (key,)).fetchone()
-            current = json.loads(row[0]) if row else dict.fromkeys(FIELDS, 0)
-            updated = _increment(current, delta, limits)
+            current = json.loads(row[0]) if row else initial
+            updated = change(current)
             db.execute("INSERT OR REPLACE INTO quotas VALUES (?, ?)", (key, json.dumps(updated)))
+            return updated
 
 
 class BlobStore:
@@ -65,6 +69,11 @@ class BlobStore:
         return open_request(req, timeout=10)
 
     def add(self, key, delta, limits):
+        self.update(key, lambda current: _increment(current, delta, limits), dict.fromkeys(FIELDS, 0))
+
+    def update(self, key, change, initial):
+        # Re-evaluate the transition on each conflict. No external side effects
+        # (in particular no mail reads) until this write has been confirmed.
         for attempt in range(8):
             try:
                 with self._request(key, {}) as response:
@@ -76,15 +85,15 @@ class BlobStore:
             except HTTPError as exc:
                 if exc.code != 404 or exc.headers.get("x-ms-error-code") != "BlobNotFound":
                     raise
-                current = dict.fromkeys(FIELDS, 0)
+                current = initial
                 condition = {"If-None-Match": "*"}
-            updated = _increment(current, delta, limits)
+            updated = change(current)
             headers = {"x-ms-blob-type": "BlockBlob", "Content-Type": "application/json", **condition}
             try:
                 with self._request(key, headers, json.dumps(updated).encode()) as response:
                     if response.status != 201:
                         raise RuntimeError("Counter write not confirmed")
-                    return
+                    return updated
             except HTTPError as exc:
                 if exc.code != 412 and not (exc.code == 409 and exc.headers.get("x-ms-error-code") == "BlobAlreadyExists"):
                     raise

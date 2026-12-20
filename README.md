@@ -4,7 +4,8 @@ Give an agent **read-only mail tools**, not mailbox credentials. Run a separate 
 per mailbox. It reads Gmail through Azure Connector Gateway or an IMAP mailbox
 over TLS, then applies the same policy to HTTP and MCP results. No send, reply,
 delete, move or flag operations. No mandatory ML runtime, telemetry client or
-message database. Optional prompt inspection and persistent counters are off by default.
+message database. Prompt inspection, persistent counters and
+[one-time historical access](#one-time-historical-access) are off by default.
 
 An agent that can read ordinary mail should not also receive password reset links
 or login codes. This is a **risk reduction layer**, not a guarantee against every
@@ -19,12 +20,14 @@ Python 3.12, using a virtual environment and your approved package index:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install -r requirements.txt -r requirements-local.txt -r requirements-mcp.txt
+python -m pip install -r requirements-approval.txt -r requirements-mcp.txt
 python -m unittest discover -s tests -v
 ```
 
 The tests use synthetic messages, fake providers, ephemeral loopback HTTP
-listeners and a real MCP stdio subprocess. They do not need cloud login or mail.
+listeners and a real MCP stdio subprocess. The owner tests generate ephemeral
+signing keys and exercise the OIDC and WebAuthn verifiers with a simulated
+Google exchange and software authenticator. No cloud login or mail required.
 For a local preview, pipe a **synthetic** RFC 5322 message to the simulator:
 
 ```sh
@@ -53,6 +56,9 @@ parameters. The server, not the caller, selects the provider and policy.
 | `/api/sync` | `cursor` = `""`, `max_results` = `20` | `count`, `withheld`, `emails`, `next_cursor`, `has_more` |
 | `/api/read` | `message_id` required, `max_chars` = `20000` | Summary plus `cc`, `body`, `body_chars`, `body_truncated`, `redactions` (body count) |
 | `/api/attachments` | `message_id` required, `include_inline_images` = `false`, `max_mb` = `25` | `subject`, `attachments` (`name`, `content_type`, `size`, `content_base64`), `skipped` (`name`, `reason`) |
+| `/api/policy` | `{}` | Effective access, caps, daily limits and historical request policy. No mailbox access or quota charge. |
+| `/api/prepare_exception` | Opt-in: `start_date`, `end_date`, `subject`, `max_results` = `1` | Short code and opaque polling ID, **not** a grant. |
+| `/api/exception_status` | Opt-in: `request_id` only | State or one-time sanitized result. |
 
 Search example: `{"query":"from:library@example.org newer_than:30d","max_results":5}`.
 Use the returned `id` verbatim as `message_id` and pass the cursor back with the
@@ -145,8 +151,157 @@ have a next page. A direct ID cannot bypass a filter. These are release
 restrictions, not provider-side isolation. Gmail links use the browser's first
 signed-in account and can open a whole thread for an already authenticated human.
 Disable links and keep browser sessions outside the agent if it can control a
-browser. IMAP has no universal webmail link. There is no agent approval,
-permission elevation or rule override operation.
+browser. IMAP has no universal webmail link. No agent tool can approve a
+request, change policy or install credentials.
+
+### One-time historical access
+
+Use this only if the agent normally has a positive `MAIL_MAX_AGE_DAYS`
+restriction and `MAIL_ACCESS=read`. Do not enable it if the agent can operate
+the owner's device, reach its passkey, change either deployment or write the
+decision store. Keep Google sessions, passkey sync, operator secrets and recovery
+outside the agent's environment. Use a trusted device and a bookmarked approval
+origin, **not** a link or code from an unsolicited message. WebAuthn checks the
+authenticator's user-verification flag, not what the human understood or which
+biometric was used. The approver must verify the details.
+
+1. `POST /api/policy {}` returns `access`, `max_age_days` (zero means no age
+   limit), `max_results`, `max_chars`, `attachments`, `max_mb`, `daily` (configured
+   caps, not remaining budget) and `exceptions` with `enabled`, `max_days`,
+   `max_results`, `max_chars`, `subject_filter`. No raw allowlists or credentials.
+   With `MAIL_EXCEPTIONS=true`, oversized requests, disabled operations, restricted
+   reads and recognized out-of-window date predicates give `422` with guidance,
+   **never** a request or notification. Ordinary searches include `scope_note`
+   when age-limited. Date syntax detection is a hint, not the enforcement point:
+   provider syntax varies; every released message must still pass the policy.
+   With the feature off, the two exception routes return `404` and the original
+   routes keep their existing behavior.
+2. Only after the user specifically asks, `POST /api/prepare_exception` with
+   e.g. `{"start_date":"2023-05-01","end_date":"2023-05-12","subject":"Workshop","max_results":3}`.
+   Dates are full UTC days from 1971, start inclusive, **end exclusive**, entirely
+   older than the normal window. The mandatory filter is a literal case-insensitive
+   substring of the decoded subject (Unicode case folding), not body search or
+   provider query syntax. Use 2–80 letters or digits with optional internal
+   spaces or hyphens; no consecutive spaces. Do not put secrets in the filter.
+   Response: `status: "pending"`, `request_id`, `user_code` (eight characters
+   grouped 4-4), `verification_uri` (fixed HTTPS home page without parameters),
+   `expires_at` (UTC), `interval: 5` seconds. The five minutes run from issuance.
+   One active request per mailbox; identical retries by the same caller keep
+   the same ID and deadline. Other active requests get `409`. At most three
+   new requests per rolling 15 minutes and five code submissions per request,
+   including successful reviews. No email, push, automatic browser or deep link.
+3. On the separate site, the owner signs in with Google, enters the code,
+   checks the mailbox, action, **last included day**, exact filter, limits and
+   expiration, then denies or approves once. Each review replaces the previous
+   challenge. Approval requires a fresh verified WebAuthn assertion, even with
+   an active login. The code, login, UI click and polling ID are insufficient.
+4. Poll `POST /api/exception_status {"request_id":"…"}` as the original caller
+   at most once every five seconds. `pending` is not consent. Stop on
+   `denied`, `expired`, `consumed`, `completed`, or unknown request (`404`).
+   `429` can indicate throttling or a daily cap. A new request can replace a
+   terminal record. Only **one** poll after approval can get `completed` with
+   `count`, `withheld` and `emails` (sanitized reads without message/thread IDs,
+   original links, file flags, downloads or a continuation token). The guard
+   atomically consumes consent **before** provider work. Errors, expiry during
+   processing, quota failures and a lost response do not allow another read.
+   This is at-most-once delivery, not guaranteed delivery. Never automatically
+   re-prepare after failure. There is no token or general change of privileges.
+
+The approved search is a single bounded batch, **not exhaustive**. Provider
+indexing, matching semantics, UID ordering, size limits and post-filtering can
+yield fewer results. IMAP dates ignore offsets, so the metadata search pads one
+day either side and checks UTC before loading bodies. Gmail uses epoch bounds.
+Both recheck exact UTC receipt time and subject, enforce sender and folder
+restrictions, withhold sensitive messages, mask content and run the configured
+detector. A detector outage prevents delivery. Only the age window is replaced;
+the normal tools, including direct ID reads and attachments, stay unchanged.
+Each prepare and poll counts toward daily operations and response bytes;
+only returned messages (including withheld rows) count toward message limits.
+
+#### Operator setup: one site and store per mailbox
+
+- Guard only: `MAIL_EXCEPTIONS=true` **last**. Default `MAIL_EXCEPTION_MAX_DAYS=31`
+  (1–366), `MAIL_EXCEPTION_MAX_RESULTS=10` (1–100, capped by `MAIL_MAX_RESULTS`).
+  Each body is limited to the smaller of 20,000 and `MAIL_MAX_CHARS`. For a
+  single May–September search an operator could explicitly choose 153 days
+  and 20 results, with `end_date` October 1. The agent cannot set these caps.
+- Both services: the same stable `MAIL_MAILBOX_ID` (1–80 ASCII alphanumerics,
+  dots, hyphens or underscores, starts alphanumeric), `MAIL_APPROVAL_ORIGIN`
+  (dedicated lowercase HTTPS origin on port 443, no trailing slash), and
+  **separate** private decision storage. Use one `MAIL_APPROVAL_BLOB_URL`
+  for all Azure replicas or one `MAIL_APPROVAL_DB` file for local services on
+  the same host. Do not share a SQLite file over network mounts. Set accurate
+  clocks. Do not reuse mailbox aliases or repoint them to different sources.
+- The store is a **trusted authorization boundary**. No agent, browser or
+  general data-processing identity may access it. SQLite uses immediate
+  transactions; Blob uses exclusive create and ETag checks. The latest record
+  contains rate counters, hashed caller binding, request ID, deadline and, while
+  active, code, filter, approved limits and review state. Never mail results,
+  OAuth tokens or private keys. Denial or consumption drops the scope and code;
+  expired records become unusable immediately but can persist until the next
+  successful access. Restrict backups and retention; never roll back live state.
+  On Azure the caller is the allowlisted Entra principal; locally it is bound
+  to the authenticated bearer (rotation invalidates outstanding requests).
+- Web only: use a Google **web** OAuth client with the exact redirect URI
+  `https://owner.example.org/callback` (replace the example origin).
+  Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_OWNER_SUB`
+  from a separately verified owner identity, **not** an email address or the
+  first visitor. Set an independent `APPROVAL_SESSION_KEY` from at least 32
+  random bytes, encoded as text. Authorization code + PKCE requests only
+  `openid`; the server checks Google signatures, issuer, audience, expiry,
+  nonce and subject. Session cookies are signed, Secure, HttpOnly, host-only,
+  SameSite=Lax, with a ten-minute login. Disable access/query string logging,
+  request capture, debug, tracing and caches, including at ingress.
+- **Passkey enrollment and recovery:** disable historical requests, wait for
+  outstanding requests to expire and stop old replicas. On a trusted operator
+  device generate a separate high-entropy bootstrap secret (32 random bytes or
+  more encoded as text). Configure only its lowercase hex SHA-256 of the exact
+  UTF-8 string as `APPROVAL_BOOTSTRAP_SHA256`, with both pinned values absent.
+  In a restricted setup window the owner signs in and enters that secret
+  delivered independently of the agent. Register under the final RP hostname
+  with user verification. The site displays **public** `APPROVAL_CREDENTIAL_ID`
+  and `APPROVAL_PUBLIC_KEY` (base64url ID and COSE key). The operator must
+  verify and install them out of band, remove the bootstrap hash and rotate
+  the session key before enabling the guard. No online activation, reset or
+  replacement API. Enrollment mode has no decision routes; ordinary mode has
+  no registration routes. Repeat this offline-controlled procedure for recovery.
+  Use a modern browser supporting WebAuthn JSON option parsers and `toJSON`.
+  Fresh challenges, not increasing device counters, provide replay protection.
+
+**Local web:** run in a separate environment with `requirements-approval.txt`,
+no mail credentials, agent token or quota database. Behind a TLS reverse proxy
+on the same trusted host forwarding the exact original Host and only HTTPS traffic:
+
+```sh
+waitress-serve --listen=127.0.0.1:8092 --url-scheme=https --call approval_site:create_app
+```
+
+**Azure web:** deploy the normal guard first with `maxAgeDays` and no
+`approvalOrigin`. Use [approval.bicep](deploy/approval.bicep) in the same
+resource group with a distinct `ownerName`, `guardStorageName` from the guard
+output, `mailboxId` matching its name, `approvalOrigin`, `googleClientId`,
+`googleClientSecret`, `googleOwnerSub`, `sessionKey`, and either `bootstrapSha256`
+or `credentialId` plus `publicKey`. Supply sensitive parameters through a secure
+deployment channel, never source, command history or outputs. Check `ownerUrl`
+and the registered redirect before enrollment. This creates separate host
+storage and a dedicated private `mail-guard-approvals` container in guard
+storage. The owner's system identity gets Blob Data Contributor there only,
+not guard-host, mail, quota or vault privileges. The guard identity already
+has storage access in this example. Do not deploy the owner package to the
+guard or relax Easy Auth: the **separate** website handles OIDC itself.
+
+```sh
+az bicep build --file deploy/approval.bicep --stdout > /dev/null
+python deploy/package.py --owner --index "$PACKAGE_INDEX"
+az functionapp deployment source config-zip --resource-group "$GROUP" \
+  --name "$OWNER_APP" --src dist/owner.zip --build-remote false
+```
+
+Verify the separate host, HTTPS, login, rejection, UV and expiration with a
+test owner and synthetic mailbox. Enable `approvalOrigin` on the guard only
+after pinning the key; `exceptionMaxDays` and `exceptionMaxResults` are optional.
+Turn off by clearing `approvalOrigin` or unsetting `MAIL_EXCEPTIONS`; let
+outstanding requests expire before enabling again.
 
 ### Rendering
 
@@ -410,7 +565,11 @@ for an Azure App Service caller set `MAIL_GUARD_RESOURCE` to the API's registere
 resource URI. With neither option, a trusted upstream must authenticate the
 HTTPS request. The adapter does not follow redirects or use environment proxies.
 
-Tools: `mail_search`, `mail_sync`, `mail_read`, `mail_download_attachments`. The last returns
+At startup the adapter loads `/api/policy` to set tool descriptions, schema
+limits and defaults. Restart after changing policy. `mail_policy` fetches fresh
+limits. Enabled deployments add `mail_prepare_exception` and `mail_exception_status`,
+never an approval tool. A legacy server returning 404 for policy keeps the four
+original tools: `mail_search`, `mail_sync`, `mail_read`, `mail_download_attachments`. The last returns
 the JSON wire format; **no automatic filesystem writes**. Existing HTTP clients
 can save files themselves. Only give the client this adapter, `guard/azure.py`
 and `guard/__init__.py`, not server configuration or access to the host.

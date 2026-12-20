@@ -1,5 +1,6 @@
 """Standalone WSGI host. Easy Auth headers have no meaning here."""
 
+import hashlib
 import hmac
 import json
 import os
@@ -12,6 +13,7 @@ from guard.http import MAX_REQUEST, ROUTES, dispatch
 def application(token: bytes):
     if len(token) < 32 or not token.isascii() or any(b < 33 or b > 126 for b in token):
         raise ValueError("A random ASCII bearer token of at least 32 characters is required")
+    local_id = hashlib.sha256(token).hexdigest()
 
     def handle(env):
         auth = env.get("HTTP_AUTHORIZATION", "").encode("utf-8")
@@ -27,7 +29,7 @@ def application(token: bytes):
         size = env.get("CONTENT_LENGTH", "")
         if not size.isdecimal() or len(size) > 6 or int(size) > MAX_REQUEST:
             return 413, {"error": "Invalid request size."}
-        return dispatch(path[5:], env["wsgi.input"].read(int(size)))
+        return dispatch(path[5:], env["wsgi.input"].read(int(size)), local_id=local_id)
 
     def serve(env, start_response):
         status, result = handle(env)

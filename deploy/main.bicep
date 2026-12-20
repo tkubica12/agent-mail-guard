@@ -23,6 +23,17 @@ param dailyOperations int = 0
 param dailyMessages int = 0
 @minValue(0)
 param dailyBytes int = 0
+@minValue(0)
+@maxValue(36500)
+param maxAgeDays int = 0
+@description('Empty disables historical requests. Set only after provisioning the separate HTTPS owner site and store.')
+param approvalOrigin string = ''
+@minValue(1)
+@maxValue(366)
+param exceptionMaxDays int = 31
+@minValue(1)
+@maxValue(100)
+param exceptionMaxResults int = 10
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: 'mg${uniqueString(resourceGroup().id, name)}'
@@ -92,8 +103,16 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'MAIL_BACKEND', value: backend }
         { name: 'MAIL_ALLOW_ATTACHMENTS', value: string(allowAttachments) }
         { name: 'MAIL_MAILBOX_ID', value: name }
+        { name: 'MAIL_MAX_AGE_DAYS', value: string(maxAgeDays) }
         { name: 'MAIL_QUOTA_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-quotas' }
       ], providerSettings,
+        empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
+          { name: 'MAIL_EXCEPTIONS', value: 'true' }
+          { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
+          { name: 'MAIL_APPROVAL_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-approvals' }
+          { name: 'MAIL_EXCEPTION_MAX_DAYS', value: string(exceptionMaxDays) }
+          { name: 'MAIL_EXCEPTION_MAX_RESULTS', value: string(exceptionMaxResults) }
+        ],
         empty(contentSafetyEndpoint) ? [] : [
           { name: 'MAIL_DETECTOR', value: 'azure' }
           { name: 'MAIL_CONTENT_SAFETY_ENDPOINT', value: contentSafetyEndpoint }
@@ -148,3 +167,4 @@ resource auth 'Microsoft.Web/sites/config@2024-04-01' = {
 
 output guardPrincipalId string = app.identity.principalId
 output guardUrl string = 'https://${app.properties.defaultHostName}'
+output guardStorageName string = storage.name

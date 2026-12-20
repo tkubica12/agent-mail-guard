@@ -1,0 +1,49 @@
+:root {
+  color: #132f36;
+  background: #f6f9f9;
+  font: 106.25%/1.5 system-ui, sans-serif;
+  --ink: #005c52;
+  --rule: #bbcdd0;
+}
+* { box-sizing: border-box; }
+body { margin: auto; width: min(36rem, 100%); padding: 0 clamp(1rem, 5vw, 2rem) 2rem; }
+header, header strong, .actions { display: flex; align-items: center; gap: .6rem; }
+header { justify-content: space-between; padding: 1.25rem 0; border-bottom: 1px solid var(--rule); }
+header strong { font-size: .94rem; }
+svg, a, footer button { color: var(--ink); }
+a { text-underline-offset: .2em; }
+main { padding: clamp(1.6rem, 6vh, 4rem) 0 2rem; }
+h1 { font-size: clamp(1.65rem, 6vw, 2.2rem); line-height: 1.14; margin: 0; text-wrap: balance; }
+p { margin: 1rem 0 1.4rem; }
+dl { display: grid; grid-template-columns: 41% 1fr; border-top: 2px solid var(--ink); }
+dt, dd { padding: .7rem 0; border-bottom: 1px solid var(--rule); }
+dt, small, #status { font-size: .92rem; color: #435d63; }
+dd { min-width: 0; margin: 0; font-weight: 650; }
+dd, pre, h1 { overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; }
+small { display: block; font-weight: 400; }
+time { font-variant-numeric: tabular-nums; }
+label { font-weight: 600; }
+input, button, .primary { border: 1px solid #708990; border-radius: .45rem; background: white; color: inherit; font: inherit; }
+input { display: block; width: 100%; padding: .7rem; margin: .4rem 0 1rem; }
+#code { font: 1.6rem/1.4 ui-monospace, monospace; text-align: center; text-transform: uppercase; letter-spacing: .12em; }
+::placeholder { color: #64747a; opacity: 1; }
+button, .primary { display: inline-block; padding: .7rem 1rem; font-weight: 650; text-decoration: none; cursor: pointer; min-height: 46px; }
+.primary { background: var(--ink); color: white; border-color: var(--ink); }
+button:hover { background: #dfebeb; }
+.primary:hover { background: #003f39; }
+:disabled { opacity: .65; cursor: not-allowed; }
+:focus-visible { outline: 3px solid #a04704; outline-offset: 4px; }
+.actions { flex-wrap: wrap; }
+.actions form { flex: 1 0 auto; }
+.actions button, main > form button { width: 100%; }
+#status:empty { margin: 0; }
+footer { border-top: 1px solid var(--rule); padding-top: .5rem; }
+footer button { border: none; background: none; padding-inline: 0; }
+@media (max-width: 32rem) {
+  dl { display: block; }
+  dt { border: 0; padding-bottom: .15rem; }
+  dd { padding-top: 0; }
+  .actions form { flex-basis: 100%; }
+  header, header strong { font-size: .84rem; }
+}
