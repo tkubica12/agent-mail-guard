@@ -1,0 +1,12 @@
+.build/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.python_packages/
+local.settings.json
+.env*
+*.zip
+*.bicepparam

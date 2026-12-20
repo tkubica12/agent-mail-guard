@@ -1,0 +1,37 @@
+"""Azure only: mandatory App Service authentication, no direct worker access."""
+
+import json
+import os
+
+import azure.functions as func
+
+from guard.http import dispatch
+
+app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
+
+
+def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
+    principals = {v.strip().lower() for v in os.getenv("ALLOWED_CALLER_OBJECT_IDS", "").split(",") if v.strip()}
+    caller = req.headers.get("x-ms-client-principal-id", "").lower()
+    provider = req.headers.get("x-ms-client-principal-idp", "").lower()
+    if not os.getenv("WEBSITE_HOSTNAME") or provider != "aad" or caller not in principals:
+        status, result = 403, {"error": "Caller not allowed."}
+    else:
+        status, result = dispatch(operation, req.get_body())
+    return func.HttpResponse(json.dumps(result), status_code=status, mimetype="application/json",
+                             headers={"Cache-Control": "no-store"})
+
+
+@app.route(route="search", methods=["POST"])
+def search(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "search")
+
+
+@app.route(route="read", methods=["POST"])
+def read(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "read")
+
+
+@app.route(route="attachments", methods=["POST"])
+def attachments(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "attachments")

@@ -1,0 +1,128 @@
+@description('Globally unique lower-case Function App name. Deploy once per mailbox.')
+@minLength(2)
+@maxLength(40)
+param name string
+param location string = resourceGroup().location
+@description('Client ID of the single-tenant API registration, configured to accept v2 tokens.')
+param apiClientId string
+@description('Application/client ID of the calling workload.')
+param callerClientId string
+@description('Service principal object ID of the calling workload in this tenant.')
+param callerObjectId string
+@allowed(['gmail', 'imap'])
+param backend string
+@description('For Gmail: HTTPS MCP URL of the preauthorized Connector Gateway. For IMAP: Key Vault URI.')
+param endpoint string
+param imapHost string = 'imap.seznam.cz'
+param allowAttachments bool = false
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'mg${uniqueString(resourceGroup().id, name)}'
+  location: location
+  kind: 'StorageV2'
+  sku: { name: 'Standard_LRS' }
+  properties: {
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  name: '${storage.name}/default/releases'
+  properties: { publicAccess: 'None' }
+}
+
+resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
+  name: '${name}-plan'
+  location: location
+  kind: 'functionapp'
+  sku: { name: 'FC1', tier: 'FlexConsumption' }
+  properties: { reserved: true }
+}
+
+var providerSettings = backend == 'gmail' ? [
+  { name: 'GMAIL_GATEWAY_MCP_URL', value: endpoint }
+] : [
+  { name: 'IMAP_HOST', value: imapHost }
+  { name: 'KEY_VAULT_URI', value: endpoint }
+  { name: 'IMAP_USER_SECRET', value: 'imap-user' }
+  { name: 'IMAP_PASSWORD_SECRET', value: 'imap-password' }
+]
+
+resource app 'Microsoft.Web/sites@2024-04-01' = {
+  name: name
+  location: location
+  kind: 'functionapp,linux'
+  identity: { type: 'SystemAssigned' }
+  properties: {
+    serverFarmId: plan.id
+    httpsOnly: true
+    functionAppConfig: {
+      runtime: { name: 'python', version: '3.12' }
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${storage.properties.primaryEndpoints.blob}releases'
+          authentication: { type: 'SystemAssignedIdentity' }
+        }
+      }
+      scaleAndConcurrency: { maximumInstanceCount: 40, instanceMemoryMB: 2048 }
+    }
+    siteConfig: {
+      minTlsVersion: '1.2'
+      ftpsState: 'Disabled'
+      appSettings: concat([
+        { name: 'AzureWebJobsStorage__accountName', value: storage.name }
+        { name: 'ALLOWED_CALLER_OBJECT_IDS', value: callerObjectId }
+        { name: 'MAIL_BACKEND', value: backend }
+        { name: 'MAIL_ALLOW_ATTACHMENTS', value: string(allowAttachments) }
+      ], providerSettings)
+    }
+  }
+  dependsOn: [container]
+}
+
+resource storageAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(storage.id, app.id, 'blob-owner')
+  scope: storage
+  properties: {
+    principalId: app.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
+  }
+}
+
+resource auth 'Microsoft.Web/sites/config@2024-04-01' = {
+  parent: app
+  name: 'authsettingsV2'
+  properties: {
+    platform: { enabled: true }
+    globalValidation: {
+      requireAuthentication: true
+      unauthenticatedClientAction: 'Return401'
+    }
+    httpSettings: { requireHttps: true }
+    login: { tokenStore: { enabled: false } }
+    identityProviders: {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          clientId: apiClientId
+          openIdIssuer: '${environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
+        }
+        validation: {
+          allowedAudiences: [apiClientId]
+          defaultAuthorizationPolicy: {
+            allowedApplications: [callerClientId]
+            allowedPrincipals: { identities: [callerObjectId] }
+          }
+        }
+      }
+    }
+  }
+}
+
+output guardPrincipalId string = app.identity.principalId
+output guardUrl string = 'https://${app.properties.defaultHostName}'

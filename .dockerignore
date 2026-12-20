@@ -1,0 +1,7 @@
+**
+!guard/
+guard/*
+!guard/*.py
+!local_server.py
+!requirements-local.txt
+guard/__pycache__/
