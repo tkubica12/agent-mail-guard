@@ -15,6 +15,14 @@ param backend string
 param endpoint string
 param imapHost string = 'imap.seznam.cz'
 param allowAttachments bool = false
+@description('Optional Azure AI Content Safety endpoint. Grant the app identity Cognitive Services User separately.')
+param contentSafetyEndpoint string = ''
+@minValue(0)
+param dailyOperations int = 0
+@minValue(0)
+param dailyMessages int = 0
+@minValue(0)
+param dailyBytes int = 0
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: 'mg${uniqueString(resourceGroup().id, name)}'
@@ -31,6 +39,11 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
 
 resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
   name: '${storage.name}/default/releases'
+  properties: { publicAccess: 'None' }
+}
+
+resource counters 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  name: '${storage.name}/default/mail-guard-quotas'
   properties: { publicAccess: 'None' }
 }
 
@@ -78,10 +91,19 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'ALLOWED_CALLER_OBJECT_IDS', value: callerObjectId }
         { name: 'MAIL_BACKEND', value: backend }
         { name: 'MAIL_ALLOW_ATTACHMENTS', value: string(allowAttachments) }
-      ], providerSettings)
+        { name: 'MAIL_MAILBOX_ID', value: name }
+        { name: 'MAIL_QUOTA_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-quotas' }
+      ], providerSettings,
+        empty(contentSafetyEndpoint) ? [] : [
+          { name: 'MAIL_DETECTOR', value: 'azure' }
+          { name: 'MAIL_CONTENT_SAFETY_ENDPOINT', value: contentSafetyEndpoint }
+        ],
+        dailyOperations > 0 ? [{ name: 'MAIL_DAILY_OPERATIONS', value: string(dailyOperations) }] : [],
+        dailyMessages > 0 ? [{ name: 'MAIL_DAILY_MESSAGES', value: string(dailyMessages) }] : [],
+        dailyBytes > 0 ? [{ name: 'MAIL_DAILY_BYTES', value: string(dailyBytes) }] : [])
     }
   }
-  dependsOn: [container]
+  dependsOn: [container, counters]
 }
 
 resource storageAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {

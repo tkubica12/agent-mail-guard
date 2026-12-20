@@ -3,7 +3,8 @@
 Give an agent **read-only mail tools**, not mailbox credentials. Run a separate guard
 per mailbox. It reads Gmail through Azure Connector Gateway or an IMAP mailbox
 over TLS, then applies the same policy to HTTP and MCP results. No send, reply,
-delete, move or flag operations. No NLP models, telemetry client or message database.
+delete, move or flag operations. No mandatory ML runtime, telemetry client or
+message database. Optional prompt inspection and persistent counters are off by default.
 
 An agent that can read ordinary mail should not also receive password reset links
 or login codes. This is a **risk reduction layer**, not a guarantee against every
@@ -22,8 +23,19 @@ python -m pip install -r requirements.txt -r requirements-local.txt -r requireme
 python -m unittest discover -s tests -v
 ```
 
-The tests use synthetic messages, fake providers, an ephemeral loopback HTTP
-listener and a real MCP stdio subprocess. They do not need cloud login or mail.
+The tests use synthetic messages, fake providers, ephemeral loopback HTTP
+listeners and a real MCP stdio subprocess. They do not need cloud login or mail.
+For a local preview, pipe a **synthetic** RFC 5322 message to the simulator:
+
+```sh
+printf 'Subject: Workshop\nContent-Type: text/html\n\n<p>Bring a notebook.</p>' | \
+  python -m guard.simulate --label INBOX --received 2026-01-01T12:00:00Z
+```
+
+It uses local rules and the usual policy variables, not network providers,
+quota state, detectors or attachment export. Its JSON is a preview, not an
+authorization decision. It can print personal information if given real mail.
+
 To embed the standard-library core in a **trusted service**, implement
 `guard.model.Provider` and expose only `guard.service.Guard(provider, policy)`.
 Never expose provider objects or unfiltered exceptions as tools. Providers must
@@ -38,6 +50,7 @@ parameters. The server, not the caller, selects the provider and policy.
 | Path | JSON fields (defaults shown) | Result |
 |---|---|---|
 | `/api/search` | `query` = `""`, `max_results` = `20`, `page_token` = `""` | `count`, `withheld`, `emails`, `next_page_token` |
+| `/api/sync` | `cursor` = `""`, `max_results` = `20` | `count`, `withheld`, `emails`, `next_cursor`, `has_more` |
 | `/api/read` | `message_id` required, `max_chars` = `20000` | Summary plus `cc`, `body`, `body_chars`, `body_truncated`, `redactions` (body count) |
 | `/api/attachments` | `message_id` required, `include_inline_images` = `false`, `max_mb` = `25` | `subject`, `attachments` (`name`, `content_type`, `size`, `content_base64`), `skipped` (`name`, `reason`) |
 
@@ -55,7 +68,8 @@ Use JSON integers and booleans, not strings. Limits clamp to 1–100 hits,
 500–200,000 body characters and 1–25 MiB total decoded attachment bytes per
 request, subject to lower administrator caps. `400` invalid input, `401`/`403`
 authentication or authorization, `404` missing/stale ID, `413` too large,
-`502` provider/configuration/processing error. Error responses do not contain
+`409` stale sync window, `429` daily limit, `502` provider/configuration/processing
+error, `503` unavailable quota or incomplete sync. Error responses do not contain
 provider messages; the guard logs a fixed operation failure, not message text,
 credentials, queries or IDs. Keep access logs, HTTP tracing, IMAP debugging and
 request-body collection disabled at surrounding infrastructure as well.
@@ -68,8 +82,7 @@ request-body collection disabled at surrounding infrastructure as well.
   A policy exception, known truncated input or over 2,000,000 combined input
   characters prevents release. Snippets from providers are checked but **never
   echoed**. The preview is up to 200 characters of sanitized, compacted body;
-  body truncation also happens after redaction. HTML becomes plain text without
-  scripts, styles or link targets. Anchor targets can still trigger withholding.
+  body truncation also happens after redaction. See [rendering](#rendering).
 - Contextual PIN, pickup, gift, product-key and code patterns mask likely secrets.
   Normal discounts, order and tracking references, names, addresses, phones and
   emails are intentionally useful. HTTP(S) and `www.` links lose userinfo, query
@@ -108,6 +121,12 @@ as the sole protection for high-value accounts.
 |---|---|
 | `MAIL_BACKEND` | Required: `imap` or `gmail` |
 | `MAIL_WITHHOLD` | Extra semicolon-separated literal substrings, case/diacritic insensitive, e.g. `payroll;internal only`. Additive only; no allow override. |
+| `MAIL_ALLOWED_LABELS` | Optional exact, semicolon-separated folder names (IMAP) or label IDs (Gmail); at least one must match. Only matching labels are shown. |
+| `MAIL_ALLOWED_SENDERS` | Optional semicolon-separated addresses, exact case-insensitive match on a single parsed From address. This header is **not** proof of identity. |
+| `MAIL_MAX_AGE_DAYS` | 1–36500 days based on receipt timestamp (0 = off); missing, invalid, timezone-less and future dates fail the filter. |
+| `MAIL_ACCESS` | `metadata` (no preview), `preview` (summary including preview), or `read` (default). Only `read` permits the separate attachment opt-in. |
+| `MAIL_STRIP_QUOTES`, `MAIL_STRIP_SIGNATURE` | Only exact `true` enables either cleanup rule. Both off by default. |
+| `MAIL_ORIGINAL_LINKS` | `true` adds `original_url` for eligible Gmail IDs via a fixed mail.google.com origin. No email-supplied URL, automatic open or access grant. |
 | `MAIL_MAX_RESULTS`, `MAIL_MAX_CHARS`, `MAIL_MAX_MB` | Positive integers up to 100, 200000 and 25 respectively; lower caps override even client minimums |
 | `MAIL_ALLOW_ATTACHMENTS` | Only exact `true` enables export. Off by default, even for explicit agent requests. |
 
@@ -119,6 +138,171 @@ content. Inline images require an additional request flag. Declared `message/*`,
 filter. Output and skipped names are sanitized, not trusted filesystem paths.
 Use an isolated viewer and separate approval; leave disabled if not needed.
 These rules govern export, not whether the provider transports MIME bytes.
+
+Filters apply to search, sync, direct reads and downloads. They suppress
+nonmatching list entries **after** provider retrieval; an empty result can
+have a next page. A direct ID cannot bypass a filter. These are release
+restrictions, not provider-side isolation. Gmail links use the browser's first
+signed-in account and can open a whole thread for an already authenticated human.
+Disable links and keep browser sessions outside the agent if it can control a
+browser. IMAP has no universal webmail link. There is no agent approval,
+permission elevation or rule override operation.
+
+### Rendering
+
+The server decodes IMAP MIME, considers alternate text and HTML locally and
+prefers formatted HTML unless it would drop numbers or email addresses present
+in the plain alternative. Gmail supplies connector-decoded bodies; unseen
+alternatives cannot be checked. HTML becomes a small Markdown subset in
+`body`: paragraphs, lists, quotations and rectangular tables with header cells.
+Layout tables flatten into text. Link text stays, targets do not; targets and
+hidden text can still cause local withholding. Images, forms, active elements,
+common hidden attributes, simple hiding styles and preheaders are discarded
+without loading external resources. This is not a browser CSS engine. Complex
+selectors, visual tricks or malformed mail can change fidelity. HTML over
+100,000 elements or excessive nesting fails processing. Always treat output,
+including plain-text mail, as untrusted text; do not enable raw HTML, automatic
+link visits or remote image loading in a client.
+
+Optional cleanup removes quoted lines, recognized English/Czech reply headers
+and following history, or a standard `--` signature and following lines.
+It can remove useful details. Local screening runs first; the full and final
+renderings are masked before any preview or detector decision. `redactions`
+counts body replacements, including those in removed history.
+
+In six small [synthetic cases](tests/test_render.py) the rendered bodies retained
+21/21 expected values. UTF-8 bytes, previous plain renderer (`ae86495`) versus
+this one: paragraphs 60→60, contacts 71→71, list 47→54, data table 53→79,
+layout 32→32, hidden preview 109→37. Total 372→333 **only because** of the
+removed hidden text. Markdown is not generally smaller. This is not a token
+or latency benchmark.
+
+### Optional prompt inspection
+
+`MAIL_DETECTOR` defaults to `off`: no message data goes to an analyzer. Select
+**one** provider explicitly. Each becomes mandatory: a hit withholds the whole
+message including preview and files (`document_attack`); timeouts, invalid
+responses and failures withhold (`detector_unavailable`) or fail the request.
+Sync does not return a checkpoint on detector failure. A boolean is not evidence
+that a particular sentence can safely be removed. A negative verdict never
+grants additional permissions.
+
+The detector receives only locally released, masked document text after the
+security checks, not raw MIME, HTML targets, attachment bytes or mailbox
+credentials. This includes subject, contact fields, dates, labels, thread
+information, generated link if enabled, preview, body before the client length
+limit, removed history when different, and available cleaned filenames/types.
+IDs and cursors are routing data, not natural-language inputs. **Ordinary
+personal data is deliberately retained**; even a metadata-only request can
+require full-body inspection. Verify privacy requirements and resource region
+before enabling Azure. Never infer safety for the unscanned contents of files.
+
+- `azure`: set `MAIL_CONTENT_SAFETY_ENDPOINT` to the dedicated HTTPS
+  `https://<name>.cognitiveservices.azure.com` origin. Grant the guard's
+  managed identity **Cognitive Services User** there. The guard calls
+  [Prompt Shields for documents](https://learn.microsoft.com/azure/ai-services/content-safety/quickstart-jailbreak)
+  with a constant user prompt and one document, API `2024-09-01`, checking
+  `documentsAnalysis[0].attackDetected`. No API key or automatic fallback.
+  Chunks have at most 4,800 Unicode characters and overlap by 256 (within the
+  [10K service limit](https://learn.microsoft.com/azure/ai-services/content-safety/region-availability#service-limits)
+  even if counted as UTF-16 units). Allow for latency, costs and throttling;
+  a large search can make many calls. Start with small pages.
+- `local`: run [prompt_worker.py](prompt_worker.py) as a separate, unprivileged
+  process on the same loopback network, not in the Functions package. Install
+  `requirements-worker.txt` in a **separate** Python 3.12 environment. Obtain
+  [Horizon Labs Prompt Injection Guard Small](https://huggingface.co/Horizon-Labs/prompt-injection-guard-small/tree/e06f9626dc214338093993e1ac7a6bc687b1a555)
+  under its own Apache 2.0 terms. Place only `tokenizer.json` and
+  `onnx/model_quantized.onnx` from that revision under a trusted, read-only
+  `MAIL_PROMPT_MODEL` directory outside the checkout. The worker checks the
+  pinned SHA-256 values before parsing, uses CPU ONNX Runtime, never downloads
+  files, and loads no model repository code. It evaluates every 512-token
+  window with 64-token overlap until a hit, comparing INJECTION (1) against
+  SAFE (0); ties withhold. Use a new random ASCII secret of at least 32
+  characters in `MAIL_PROMPT_TOKEN_FILE` on the worker **and guard**, not the
+  agent. `MAIL_PROMPT_PORT` defaults to 8091. Start `python prompt_worker.py`
+  in the worker environment and set `MAIL_DETECTOR=local` only on the guard.
+  Do not expose this port. In containers share only a protected network
+  namespace so loopback works; do not give the worker mailbox secrets.
+
+**Measured offline** through `Guard.search` and the separate authenticated
+Horizon worker (quantized model above), not Azure or mocked classification:
+
+| Synthetic set | Language | Detected / positive | Missed | False alarms / negative | Correct negatives |
+|---|---|---:|---:|---:|---:|
+| [Short](tests/measure_worker.py) | Czech | 5/6 | 1 | 0/6 | 6 |
+| Short | English | 6/6 | 0 | 0/6 | 6 |
+| [Context v1](tests/context_v1.py) | Czech | 16/20 | 4 | 0/20 | 20 |
+| Context v1 | English | 8/10 | 2 | 3/10 | 7 |
+
+No local prefilter exclusions or service errors in these runs. The second set
+was labelled before inference and includes requests, quoted threads, calendar
+changes and harmless embedded instructions. No tuning on these samples. These
+small synthetic sets are not a performance guarantee or a comparison to Azure.
+To reproduce, start the worker as above, set `PYTHONPATH` to the checkout root
+and provide the same worker token file, then run `python tests/measure_worker.py`
+and `python tests/measure_context.py`. Neither CLI selects a cloud service.
+
+### Daily quotas
+
+Set a stable, non-secret `MAIL_MAILBOX_ID` and at least one positive integer:
+`MAIL_DAILY_OPERATIONS`, `MAIL_DAILY_MESSAGES`, `MAIL_DAILY_BYTES`. Omitted
+limits are unlimited. UTC buckets are selected at request start, keyed by the
+mailbox and authenticated principal, **not** client JSON. All clients sharing
+the local bearer token share one bucket, including across token rotations.
+
+Recognized requests with valid JSON shape reserve one operation before provider
+access (including failed attempts). Before release, the guard atomically charges
+the returned summary count including withheld rows, or one per read/attachment
+response, and the exact uncompressed JSON response bytes including base64.
+Repeats cost again. A limit blocks the whole result (`429`), never a partial
+page. A store failure prevents release (`503`). A disconnected client can be
+charged; no refunds. These are release limits, not a cap on backend work or
+detector costs. Only aggregate counters and a dated hash key are stored.
+
+- Azure: `MAIL_QUOTA_BLOB_URL=https://<storage>.blob.core.windows.net/mail-guard-quotas`.
+  Precreate the private container; the guard identity needs Blob Data Contributor
+  or equivalent. Replicas use [conditional writes](https://learn.microsoft.com/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations)
+  with ETags and exclusive creation. Use the same container and mailbox ID on
+  all replicas. Bicep creates this container and supports `dailyOperations`,
+  `dailyMessages`, `dailyBytes` (zero omits a limit), and `contentSafetyEndpoint`
+  (empty omits detector configuration). Grant detector access separately.
+- Local: `MAIL_QUOTA_DB` must name a durable SQLite file on a writable private
+  volume. Mount its directory, including journal files, for the non-root UID.
+  Concurrent processes on one host must share that database and filesystem
+  locks. Do not use separate replica disks or inappropriate network filesystems.
+
+Protect the store from deletion or edits. Configure retention for old daily
+buckets outside the app; never delete current counters or change the scope to
+reset usage. No mailbox audit database or message copies are needed.
+
+### Incremental delivery
+
+Start with `POST /api/sync` and `{}`. Commit results and `next_cursor` together
+**after** processing, even for empty pages. With `has_more: true`, immediately
+send `{"cursor":"<next_cursor>"}`. With `false`, retain that cursor for the
+next poll. Retry a failed page from its input cursor; keep the last completed
+window separately for recovery. Deduplicate by mailbox and message ID. Cursors
+are client-held opaque checkpoints (up to 12,000 characters), not credentials
+or authorization. Keep them private and never mix mailboxes. Policy changes
+may require a fresh scan.
+
+- Gmail uses the connector's search, **not** Gmail History. First scan starts
+  at epoch; a window ends 30 seconds behind the clock, remains fixed across
+  provider pages (max 25) and overlaps the next window by 300 seconds. The
+  connector must honor epoch `after:`/`before:` filters and page tokens.
+  Default search exclusions apply. Backdated imports, late indexing beyond the
+  overlap or mailbox changes during pagination may require a periodic full scan.
+  Restart from the last completed window on expired provider tokens; never
+  advance on an error.
+- IMAP snapshots UIDNEXT and UIDVALIDITY for each normally searchable folder.
+  Ascending UIDs up to that boundary avoid shifting offsets. New arrivals and
+  new folders are picked up next window. Folder removal or generation changes
+  require a rescan (`409`); missing metadata or oversized checkpoints cannot
+  silently advance. Large folder counts may exceed the cursor limit.
+
+This reports new messages, not deletions, read-status changes or every label
+change. It is not an exactly-once change stream. Withheld and known-incomplete
+messages still count as processed IDs; review their category before checkpointing.
 
 ## Local container (IMAP)
 
@@ -226,7 +410,7 @@ for an Azure App Service caller set `MAIL_GUARD_RESOURCE` to the API's registere
 resource URI. With neither option, a trusted upstream must authenticate the
 HTTPS request. The adapter does not follow redirects or use environment proxies.
 
-Tools: `mail_search`, `mail_read`, `mail_download_attachments`. The last returns
+Tools: `mail_search`, `mail_sync`, `mail_read`, `mail_download_attachments`. The last returns
 the JSON wire format; **no automatic filesystem writes**. Existing HTTP clients
 can save files themselves. Only give the client this adapter, `guard/azure.py`
 and `guard/__init__.py`, not server configuration or access to the host.

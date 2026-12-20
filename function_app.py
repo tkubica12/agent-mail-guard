@@ -17,7 +17,7 @@ def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
     if not os.getenv("WEBSITE_HOSTNAME") or provider != "aad" or caller not in principals:
         status, result = 403, {"error": "Caller not allowed."}
     else:
-        status, result = dispatch(operation, req.get_body())
+        status, result = dispatch(operation, req.get_body(), caller=caller)
     return func.HttpResponse(json.dumps(result), status_code=status, mimetype="application/json",
                              headers={"Cache-Control": "no-store"})
 
@@ -25,6 +25,11 @@ def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
 @app.route(route="search", methods=["POST"])
 def search(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "search")
+
+
+@app.route(route="sync", methods=["POST"])
+def sync(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "sync")
 
 
 @app.route(route="read", methods=["POST"])

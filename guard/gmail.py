@@ -3,13 +3,15 @@
 import base64
 import json
 import os
+import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request
 
 from .azure import managed_identity_token, open_request
-from .model import Attachment, Message, NotFound, SearchPage
+from .model import Attachment, Message, NotFound, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
+from .sanitizer import redact
 from .text import html_text
 
 VERSION = "2025-03-26"
@@ -139,6 +141,13 @@ class GmailBackend:
     def __init__(self, url: str | None = None):
         self.client = GatewayClient(url or os.environ["GMAIL_GATEWAY_MCP_URL"])
 
+    @staticmethod
+    def original_url(msg: Message) -> str | None:
+        key = msg.thread_id or msg.id
+        if re.fullmatch(r"[a-fA-F0-9]{10,32}", key) and redact(key)[1] == 0:
+            return f"https://mail.google.com/mail/u/0/#all/{key}"
+        return None
+
     def get(self, message_id: str, *, with_attachments: bool = False) -> Message:
         args = {"id": message_id}
         if with_attachments:
@@ -148,27 +157,65 @@ class GmailBackend:
             raise RuntimeError("Message mismatch")
         return _message(data, with_attachments)
 
+    def _page(self, query: str, wanted: int, page_token: str) -> SearchPage:
+        args = {"maxResults": min(25, wanted)}
+        if query:
+            args["searchQuery"] = query
+        if page_token:
+            args["pageToken"] = page_token
+        data = self.client.call("gmail_SearchEmails", args)
+        rows = data["Emails"]
+        if not isinstance(rows, list) or len(rows) > args["maxResults"]:
+            raise RuntimeError("Invalid Gmail page")
+        messages = []
+        for row in rows:
+            msg = _message(row)
+            if not msg.complete:
+                full = self.get(msg.id)
+                full.alternatives.extend([msg.subject, msg.sender, msg.snippet, msg.text])
+                msg = full
+            messages.append(msg)
+        token = data.get("NextPageToken") or data.get("nextPageToken")
+        if token and (not isinstance(token, str) or token == page_token):
+            raise RuntimeError("Invalid gateway cursor")
+        return SearchPage(messages, token or None)
+
+    def sync(self, state: dict | None, wanted: int) -> SyncPage:
+        # The connector exposes search, not the Gmail history API. Freeze the
+        # upper bound through pagination, then overlap the next window.
+        now = int(time.time())
+        start, end, token = 0, 0, ""
+        if state is not None:
+            start, end, token = (state.get(k) for k in ("start", "end", "token"))
+            if (state.get("provider") != "gmail" or type(start) is not int or type(end) is not int
+                    or not 0 <= start <= now or not 0 <= end <= now or not isinstance(token, str)
+                    or len(token) > 4096 or bool(token) != bool(end) or (end and start >= end)):
+                raise UserError()
+        end = end or now - 30
+        if end <= start:
+            raise SyncUnavailable()
+        query = f"after:{start} before:{end}"
+        try:
+            page = self._page(query, wanted, token)
+        except NotFound:
+            raise StaleCursor() from None
+        if page.next_page_token:
+            if len(page.next_page_token) > 4096:
+                raise SyncUnavailable()
+            checkpoint = dict(provider="gmail", start=start, end=end, token=page.next_page_token)
+        else:
+            checkpoint = dict(provider="gmail", start=max(0, end - 300), end=0, token="")
+        return SyncPage(page.messages, checkpoint, bool(page.next_page_token))
+
     def search(self, query: str, wanted: int, page_token: str) -> SearchPage:
         messages, seen = [], set()
         while len(messages) < wanted:
             if page_token in seen:
                 raise RuntimeError("Repeated gateway cursor")
             seen.add(page_token)
-            args = {"maxResults": min(25, wanted - len(messages))}
-            if query:
-                args["searchQuery"] = query
-            if page_token:
-                args["pageToken"] = page_token
-            data = self.client.call("gmail_SearchEmails", args)
-            rows = data["Emails"] or []
-            for row in rows:
-                msg = _message(row)
-                if not msg.complete:
-                    full = self.get(msg.id)
-                    full.alternatives.extend([msg.subject, msg.sender, msg.snippet, msg.text])
-                    msg = full
-                messages.append(msg)
-            page_token = data.get("NextPageToken") or data.get("nextPageToken")
-            if not page_token or not rows:
+            page = self._page(query, wanted - len(messages), page_token)
+            messages.extend(page.messages)
+            page_token = page.next_page_token
+            if not page_token or not page.messages:
                 break
         return SearchPage(messages, page_token or None)

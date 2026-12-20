@@ -1,6 +1,7 @@
 """TLS IMAP, EXAMINE only, never mark messages seen."""
 
 import base64
+import hashlib
 import imaplib
 import os
 import re
@@ -11,7 +12,7 @@ from email import message_from_bytes, policy
 from email.utils import parseaddr
 
 from .azure import key_vault_secret
-from .model import Attachment, Message, NotFound, SearchPage, UserError
+from .model import Attachment, Message, NotFound, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
 from .query import HEADERS, Query, parse_query, quote, render
 from .sanitizer import fold
 from .text import html_text
@@ -208,9 +209,15 @@ def _parse(msg: Message, raw: bytes, export: bool):
 
     visit(mail)
     msg.has_attachments = bool(msg.attachments)
-    msg.text = "\n".join(plain) or "\n".join(html)
-    if plain:
-        msg.alternatives.extend(html)
+    plain_body, rich_body = "\n".join(plain), "\n".join(html)
+    # Keep detailed text alternatives when HTML would lose structured data.
+    tokens = r"(?<![\w.+-])[\w.+-]+@[\w.-]+|\d+"
+    if rich_body and set(re.findall(tokens, plain_body)) <= set(re.findall(tokens, rich_body)):
+        msg.text = rich_body
+        msg.alternatives.append(plain_body)
+    else:
+        msg.text = plain_body
+        msg.alternatives.append(rich_body)
     return msg
 
 
@@ -255,6 +262,64 @@ class ImapBackend:
             if not info:
                 raise NotFound()
             return _load(client, folder, generation, info, with_attachments)
+
+    def sync(self, state: dict | None, wanted: int) -> SyncPage:
+        positions, pending = {}, False
+        if state is not None:
+            positions, pending = state.get("positions"), state.get("pending")
+            if state.get("provider") != "imap" or not isinstance(positions, dict) or type(pending) is not bool:
+                raise UserError()
+            for entry in positions.values():
+                if (not isinstance(entry, list) or len(entry) != 3
+                        or not all(type(v) is int and 0 <= v < 2**32 for v in entry)
+                        or entry[1] > entry[2] or not entry[0]):
+                    raise UserError()
+        with self._connect() as client:
+            folders = {hashlib.sha256(raw.encode()).hexdigest()[:32]: raw for raw in _folders(client, Query())}
+            if positions.keys() - folders.keys():
+                raise StaleCursor()
+            if not pending:
+                # Pin every folder before releasing the first page. Later arrivals
+                # must not shift, starve or extend a window already in progress.
+                for key, folder in folders.items():
+                    generation = _examine(client, folder)
+                    previous, last, _ = positions.get(key, [generation, 0, 0])
+                    if generation != previous:
+                        raise StaleCursor()
+                    next_uid = client.response("UIDNEXT")[1][0]
+                    if not next_uid or not last < int(next_uid) <= 2**32:
+                        raise SyncUnavailable()
+                    positions[key] = [generation, last, int(next_uid) - 1]
+            messages = []
+            used = 0
+            for key in sorted(positions):
+                generation, last, upper = positions[key]
+                if last == upper:
+                    continue
+                if len(messages) == wanted:
+                    break
+                folder = folders[key]
+                if _examine(client, folder) != generation:
+                    raise StaleCursor()
+                hits = sorted(_search(client, f"UID {last + 1}:{upper}"))
+                if any(not last < uid <= upper for uid in hits):
+                    raise SyncUnavailable()
+                batch = hits[:wanted - len(messages)]
+                info = {entry[1]: entry for entry in _info(client, batch)}
+                if info.keys() != set(batch):
+                    raise SyncUnavailable()
+                for uid in batch:
+                    item = info[uid]
+                    cost = item[2] if item[2] <= MAX_BYTES else 0
+                    if used + cost > 64 * 1024 * 1024:
+                        return SyncPage(messages, dict(provider="imap", positions=positions, pending=True), True)
+                    messages.append(_load(client, folder, generation, item))
+                    used += cost
+                    positions[key][1] = uid
+                if len(batch) == len(hits):
+                    positions[key][1] = upper
+            more = any(last < upper for _, last, upper in positions.values())
+            return SyncPage(messages, dict(provider="imap", positions=positions, pending=more), more)
 
     def search(self, query: str, wanted: int, page_token: str) -> SearchPage:
         terms = parse_query(query)

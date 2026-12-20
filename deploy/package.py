@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = (
     "function_app.py", "host.json", "requirements.txt", "guard/__init__.py", "guard/azure.py",
     "guard/gmail.py", "guard/http.py", "guard/imap.py", "guard/model.py", "guard/numbers.py",
-    "guard/query.py", "guard/sanitizer.py", "guard/service.py", "guard/text.py",
+    "guard/query.py", "guard/sanitizer.py", "guard/service.py", "guard/text.py", "guard/detector.py", "guard/quota.py",
 )
 
 
