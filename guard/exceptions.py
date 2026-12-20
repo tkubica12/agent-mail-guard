@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
 from .approval import Approvals, Unavailable, digest
+from .detector import detector_mode
 from .imap import ImapBackend
 from .model import UserError
 from .quota import FIELDS
@@ -99,7 +100,7 @@ def scope(policy, start_date=None, end_date=None, subject=None, max_results=1):
     backend = os.environ["MAIL_BACKEND"]
     if backend not in ("imap", "gmail"):
         raise ValueError("Invalid backend")
-    binding = digest([asdict(policy), limits, backend, os.getenv("MAIL_DETECTOR", "off"), os.environ["MAIL_MAILBOX_ID"]])
+    binding = digest([asdict(policy), limits, backend, detector_mode(), os.environ["MAIL_MAILBOX_ID"]])
     return dict(start_date=start_date, end_date=end_date, subject=subject, max_results=max_results,
                 max_chars=limits["max_chars"], binding=binding)
 

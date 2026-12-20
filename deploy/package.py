@@ -2,6 +2,7 @@
 
 import argparse
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -21,20 +22,39 @@ OWNER_FILES = (
 )
 
 
-def build(output: Path, index: str, owner: bool = False):
-    requirements = "requirements-approval.txt" if owner else "requirements.txt"
+def build(output: Path, index: str, owner: bool = False, horizon: Path | None = None):
+    files = OWNER_FILES if owner else FILES
+    requirements = ["-r", str(ROOT / ("requirements-approval.txt" if owner else "requirements.txt"))]
+    assets = {}
+    if horizon is not None:
+        if owner:
+            raise ValueError("The owner site cannot contain a classifier")
+        sys.path.insert(0, str(ROOT))
+        try:
+            from guard.horizon import ASSETS, MODEL_DIR, verified
+        finally:
+            sys.path.pop(0)
+        files += ("guard/horizon.py", "requirements-horizon.txt")
+        requirements.extend(["-r", str(ROOT / "requirements-horizon.txt")])
+        assets = {f"{MODEL_DIR}/{name}": verified(horizon, name) for name in ASSETS}
     with tempfile.TemporaryDirectory() as work:
         packages = Path(work) / ".python_packages" / "lib" / "site-packages"
         subprocess.run([
-            "uv", "pip", "install", "--target", str(packages), "--only-binary", ":all:",
+            "uv", "pip", "install", "--target", str(packages), "--only-binary", ":all:", "--link-mode", "copy",
             "--python-version", "3.12", "--python-platform", "x86_64-manylinux_2_28",
-            "--default-index", index, "-r", str(ROOT / requirements),
+            "--default-index", index, *requirements,
         ], check=True)
         output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-            for name in OWNER_FILES if owner else FILES:
+            for name in files:
+                if horizon is not None and name == "guard/__init__.py":
+                    # A missing or damaged model must not change the package default.
+                    archive.writestr(name, '"""Private Horizon build."""\n\nDEFAULT_DETECTOR = "embedded"\n')
+                    continue
                 target = Path(name).name if name in ("approval_site/function_app.py", "approval_site/host.json") else name
                 archive.write(ROOT / name, target)
+            for name, data in assets.items():
+                archive.writestr(name, data)
             for path in sorted(packages.rglob("*")):
                 if path.is_file() and "__pycache__" not in path.parts:
                     archive.write(path, path.relative_to(work).as_posix())
@@ -43,7 +63,10 @@ def build(output: Path, index: str, owner: bool = False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", required=True, help="Approved Python simple index URL (without credentials)")
-    parser.add_argument("--owner", action="store_true", help="Build the separate owner site, not the mail API")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--owner", action="store_true", help="Build the separate owner site, not the mail API")
+    target.add_argument("--horizon", type=Path, help="Include pinned files from this directory in a private guard ZIP")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    build(args.output or ROOT / "dist" / ("owner.zip" if args.owner else "guard.zip"), args.index, args.owner)
+    name = "owner" if args.owner else "guard-horizon" if args.horizon else "guard"
+    build(args.output or ROOT / "dist" / f"{name}.zip", args.index, args.owner, args.horizon)

@@ -1,16 +1,23 @@
-import json
+import hashlib
 import secrets
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from waitress import create_server
 
-from guard.detector import AzureShield, LocalShield, chunks, configured_detector
+from deploy.package import build
+from guard import horizon
+from guard.detector import LocalShield, chunks, configured_detector
 from guard.gmail import GmailBackend
+from guard.http import dispatch
 from guard.model import Attachment, Message
 from guard.service import Guard, Policy
 from prompt_worker import application
@@ -60,25 +67,84 @@ class DetectorTests(unittest.TestCase):
             self.assertNotIn("private", str(logs.output))
             self.assertNotIn("Private", str(result))
 
-    def test_azure_documents_wire(self):
+    def test_detector_modes(self):
         with patch.dict("os.environ", {}, clear=True):
             self.assertIsNone(configured_detector())
-        self.assertRaises(ValueError, AzureShield, "https://example.org")
-        client = AzureShield("https://example.cognitiveservices.azure.com")
-        with patch("guard.detector.managed_identity_token", return_value="synthetic") as token, \
-                patch("guard.detector.open_request") as send, patch("guard.detector.json.load") as load:
-            send.return_value.__enter__.return_value.status = 200
-            load.return_value = {"documentsAnalysis": [{"attackDetected": True}]}
-            self.assertTrue(client.attack("document only"))
-            req = send.call_args.args[0]
-            token.assert_called_with("https://cognitiveservices.azure.com")
-            self.assertEqual(req.get_header("Authorization"), "Bearer synthetic")
-            self.assertTrue(req.full_url.endswith("/contentsafety/text:shieldPrompt?api-version=2024-09-01"))
-            data = json.loads(req.data)
-            self.assertEqual(data["documents"], ["document only"])
-            self.assertNotIn("document only", data["userPrompt"])
-            load.return_value = {"documentsAnalysis": []}
-            self.assertRaises(ValueError, client.attack, "text")
+        with patch.dict("os.environ", MAIL_DETECTOR="local", MAIL_PROMPT_TOKEN_FILE="worker-token"):
+            self.assertIsInstance(configured_detector(), LocalShield)
+        with patch.dict("os.environ", MAIL_DETECTOR="embedded"):
+            self.assertIs(configured_detector(), horizon.embedded)
+        for mode in ["azure", "", "unknown"]:
+            with self.subTest(mode=mode), patch.dict("os.environ", {"MAIL_BACKEND": "gmail", "MAIL_DETECTOR": mode},
+                                                    clear=True), patch("guard.gmail.GmailBackend") as backend:
+                with self.assertLogs(level="ERROR"):
+                    status, result = dispatch("search", b"{}")
+                self.assertEqual(status, 502)
+                self.assertNotIn("emails", result)
+                backend.return_value.search.assert_not_called()
+
+    def test_private_package_default_survives_missing_assets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package = root / "guard.zip"
+            with patch("deploy.package.subprocess.run"), patch.object(horizon, "verified", return_value=b"fixture"):
+                build(package, "unused", horizon=root)
+                self.assertRaises(ValueError, build, package, "unused", owner=True, horizon=root)
+            with zipfile.ZipFile(package) as archive:
+                for name in archive.namelist():
+                    if name.startswith("guard/"):
+                        archive.extract(name, root)
+            # Isolate imports from both the checkout and any installed ML runtime.
+            subprocess.run([sys.executable, "-IS", "-c", """
+import os, sys
+from unittest.mock import Mock
+sys.path.insert(0, '.')
+os.environ.pop('MAIL_DETECTOR', None)
+from guard.detector import configured_detector
+from guard.model import Message
+from guard.service import Guard
+guard = Guard(Mock(), detector=configured_detector())
+result = guard.read_result(Message('m', text='private body'), 500)
+assert result['security_category'] == 'detector_unavailable' and result['body'] is None
+os.environ['MAIL_DETECTOR'] = 'off'
+assert configured_detector() is None
+"""], cwd=root, check=True, capture_output=True)
+
+    def test_embedded_initializes_once_across_requests(self):
+        with patch.object(horizon, "embedded", horizon.EmbeddedShield()), \
+                patch.dict("os.environ", MAIL_DETECTOR="embedded"), \
+                patch.object(horizon, "load_classifier", return_value=lambda text: "notice" in text) as load:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outcomes = list(pool.map(lambda text: configured_detector().attack(text), ["notice", "hello"] * 10))
+            self.assertEqual(outcomes, [True, False] * 10)
+            load.assert_called_once()
+
+    def test_embedded_invalid_model_and_load_failure_withhold_all_outputs(self):
+        model = "onnx/model_quantized.onnx"
+        fixture = b"valid"
+        assets = {name: (len(fixture), hashlib.sha256(fixture).hexdigest()) for name in ("tokenizer.json", model)}
+        runtime = Mock()
+        runtime.InferenceSession.side_effect = RuntimeError("private failure")
+        msg = Message("a", "Private", text="Private", attachments=[Attachment("Private", "text/plain", b"bytes")])
+        with tempfile.TemporaryDirectory() as temp, patch.object(horizon, "MODEL_DIR", Path(temp)), \
+                patch.object(horizon, "ASSETS", assets), \
+                patch.dict(sys.modules, {"numpy": Mock(), "tokenizers": Mock(), "onnxruntime": runtime}):
+            (Path(temp) / "tokenizer.json").write_bytes(fixture)
+            path = Path(temp) / model
+            path.parent.mkdir()
+            for case, data in [("missing", None), ("truncated", b"bad"), ("hash", b"wrong"), ("load", fixture)]:
+                with self.subTest(case=case), self.assertLogs(level="ERROR") as logs:
+                    if data is not None:
+                        path.write_bytes(data)
+                    guard = Guard(Fake(msg), Policy(attachments=True), horizon.EmbeddedShield())
+                    row = guard.search()["emails"][0]
+                    self.assertEqual(row["security_category"], "detector_unavailable")
+                    self.assertIsNone(row["snippet"])
+                    self.assertNotIn("Private", str(row))
+                    self.assertIsNone(guard.read("a")["body"])
+                    self.assertEqual(guard.attachments("a")["attachments"], [])
+                    self.assertNotIn("private failure", str(logs.output))
+                    self.assertEqual(runtime.InferenceSession.call_count, int(case == "load"))
 
     def test_local_worker_boundary(self):
         token = secrets.token_urlsafe()

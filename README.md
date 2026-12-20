@@ -4,8 +4,10 @@ Give an agent **read-only mail tools**, not mailbox credentials. Run a separate 
 per mailbox. It reads Gmail through Azure Connector Gateway or an IMAP mailbox
 over TLS, then applies the same policy to HTTP and MCP results. No send, reply,
 delete, move or flag operations. No mandatory ML runtime, telemetry client or
-message database. Prompt inspection, persistent counters and
+message database. Persistent counters and
 [one-time historical access](#one-time-historical-access) are off by default.
+[Prompt inspection](#optional-prompt-inspection) is opt-in; choosing the
+private Horizon build enables it by default.
 
 An agent that can read ordinary mail should not also receive password reset links
 or login codes. This is a **risk reduction layer**, not a guarantee against every
@@ -334,8 +336,18 @@ or latency benchmark.
 
 ### Optional prompt inspection
 
-`MAIL_DETECTOR` defaults to `off`: no message data goes to an analyzer. Select
-**one** provider explicitly. Each becomes mandatory: a hit withholds the whole
+Both execution modes run the same Horizon Labs model locally. Neither sends
+mail to a cloud classifier. Choose `MAIL_DETECTOR` on the guard, not the agent:
+
+| Value | Behavior |
+|---|---|
+| Unset | `embedded` in `guard-horizon.zip`; `off` in the source tree and `guard.zip` |
+| `embedded` | Run inside the guard process; requires the private model build |
+| `local` | Use the separate authenticated loopback worker |
+| `off` | Explicitly skip model inspection, never the mandatory local policy |
+
+An empty string, retired `azure` selection or any other unknown value rejects
+mail requests. There is no automatic fallback. A hit withholds the whole
 message including preview and files (`document_attack`); timeouts, invalid
 responses and failures withhold (`detector_unavailable`) or fail the request.
 Sync does not return a checkpoint on detector failure. A boolean is not evidence
@@ -349,38 +361,54 @@ information, generated link if enabled, preview, body before the client length
 limit, removed history when different, and available cleaned filenames/types.
 IDs and cursors are routing data, not natural-language inputs. **Ordinary
 personal data is deliberately retained**; even a metadata-only request can
-require full-body inspection. Verify privacy requirements and resource region
-before enabling Azure. Never infer safety for the unscanned contents of files.
+require full-body inspection. Never infer safety for unscanned file contents.
 
-- `azure`: set `MAIL_CONTENT_SAFETY_ENDPOINT` to the dedicated HTTPS
-  `https://<name>.cognitiveservices.azure.com` origin. Grant the guard's
-  managed identity **Cognitive Services User** there. The guard calls
-  [Prompt Shields for documents](https://learn.microsoft.com/azure/ai-services/content-safety/quickstart-jailbreak)
-  with a constant user prompt and one document, API `2024-09-01`, checking
-  `documentsAnalysis[0].attackDetected`. No API key or automatic fallback.
-  Chunks have at most 4,800 Unicode characters and overlap by 256 (within the
-  [10K service limit](https://learn.microsoft.com/azure/ai-services/content-safety/region-availability#service-limits)
-  even if counted as UTF-16 units). Allow for latency, costs and throttling;
-  a large search can make many calls. Start with small pages.
-- `local`: run [prompt_worker.py](prompt_worker.py) as a separate, unprivileged
-  process on the same loopback network, not in the Functions package. Install
-  `requirements-worker.txt` in a **separate** Python 3.12 environment. Obtain
-  [Horizon Labs Prompt Injection Guard Small](https://huggingface.co/Horizon-Labs/prompt-injection-guard-small/tree/e06f9626dc214338093993e1ac7a6bc687b1a555)
-  under its own Apache 2.0 terms. Place only `tokenizer.json` and
-  `onnx/model_quantized.onnx` from that revision under a trusted, read-only
-  `MAIL_PROMPT_MODEL` directory outside the checkout. The worker checks the
-  pinned SHA-256 values before parsing, uses CPU ONNX Runtime, never downloads
-  files, and loads no model repository code. It evaluates every 512-token
-  window with 64-token overlap until a hit, comparing INJECTION (1) against
-  SAFE (0); ties withhold. Use a new random ASCII secret of at least 32
-  characters in `MAIL_PROMPT_TOKEN_FILE` on the worker **and guard**, not the
-  agent. `MAIL_PROMPT_PORT` defaults to 8091. Start `python prompt_worker.py`
-  in the worker environment and set `MAIL_DETECTOR=local` only on the guard.
-  Do not expose this port. In containers share only a protected network
-  namespace so loopback works; do not give the worker mailbox secrets.
+Obtain [Horizon Labs Prompt Injection Guard Small](https://huggingface.co/Horizon-Labs/prompt-injection-guard-small/tree/e06f9626dc214338093993e1ac7a6bc687b1a555)
+under its own Apache 2.0 terms. Place only `tokenizer.json` and
+`onnx/model_quantized.onnx` from that revision under a trusted read-only
+directory outside the checkout. The [loader](guard/horizon.py) checks the
+pinned sizes and SHA-256 hashes before parsing. It downloads nothing and loads
+no model repository code. Each chunk (up to 4,800 Unicode characters, 256
+overlap) is evaluated with CPU ONNX Runtime in 512-token windows with 64-token
+overlap until a hit. INJECTION (1) scoring at least SAFE (0) withholds.
 
-**Measured offline** through `Guard.search` and the separate authenticated
-Horizon worker (quantized model above), not Azure or mocked classification:
+**Embedded Functions build.** Use Python 3.12 and `uv` as for the
+[small build](#azure-functions). Set `MODEL_DIR` to the above directory at
+build time only:
+
+```sh
+python deploy/package.py --index "$PACKAGE_INDEX" --horizon "$MODEL_DIR"
+```
+
+Deploy `dist/guard-horizon.zip` privately with remote build disabled. It contains
+Linux x86-64 dependencies and both verified files under `models/horizon/`.
+Never commit or publish the ZIP or weights. No new service, credential or
+role is required. The model runtime shares **the guard's identity and memory**.
+The first eligible message initializes it once per Python process; concurrent
+inference is serialized. A failed initialization stays closed until restart.
+Missing files cannot change the package default, which is compiled into
+`guard/__init__.py` at packaging time.
+
+For migration, remove the retired endpoint and its dedicated role grant,
+and set `MAIL_DETECTOR=embedded` explicitly in deployment configuration.
+This also makes an accidental rollback to the small build fail closed.
+The Bicep `detector` parameter accepts `embedded`, `off`, or its default `''`
+(omit the setting and use the package default). To disable inspection in the
+private build requires explicit `off`. Test changes against synthetic mail first.
+
+**Separate worker.** Run [prompt_worker.py](prompt_worker.py) unprivileged on
+the same loopback network, not in the Functions package. Install
+`requirements-worker.txt` in a separate Python 3.12 environment and set
+`MAIL_PROMPT_MODEL` to the model directory on the worker. Use a new random
+ASCII secret of at least 32 characters in `MAIL_PROMPT_TOKEN_FILE` on the
+worker **and guard**, not the agent. `MAIL_PROMPT_PORT` defaults to 8091.
+Start `python prompt_worker.py` there and set `MAIL_DETECTOR=local` on the
+guard. Do not expose this port. In containers share a protected network
+namespace for loopback; keep mailbox credentials and identity access away
+from the worker.
+
+**Measured offline** through `Guard.search` with both the authenticated
+worker and the embedded Linux build. Both gave these counts:
 
 | Synthetic set | Language | Detected / positive | Missed | False alarms / negative | Correct negatives |
 |---|---|---:|---:|---:|---:|
@@ -392,10 +420,30 @@ Horizon worker (quantized model above), not Azure or mocked classification:
 No local prefilter exclusions or service errors in these runs. The second set
 was labelled before inference and includes requests, quoted threads, calendar
 changes and harmless embedded instructions. No tuning on these samples. These
-small synthetic sets are not a performance guarantee or a comparison to Azure.
+small synthetic sets are not a performance guarantee.
 To reproduce, start the worker as above, set `PYTHONPATH` to the checkout root
 and provide the same worker token file, then run `python tests/measure_worker.py`
-and `python tests/measure_context.py`. Neither CLI selects a cloud service.
+and `python tests/measure_context.py`.
+
+**Local Linux sizing, not a Flex deployment.** One private build measured
+298,144,105 bytes zipped, 469,988,393 unpacked. On x86-64 Ubuntu 22.04 under
+WSL, CPython 3.12.13, mounted Windows disk, one process per run, swap disabled:
+
+| Linux memory limit | Lazy load | First page including load | Warm page median (5) | Peak process RSS through load / pages |
+|---|---:|---:|---:|---:|
+| 2,048 MiB | 16.91 s | 19.22 s | 2.14 s | 987.6 / 987.6 MiB |
+| 4,096 MiB | 14.37 s | 16.47 s | 1.97 s | 987.8 / 987.8 MiB |
+
+Extract the ZIP to a new directory and run
+`python3.12 -BIS tests/measure_embedded.py "$EXTRACTED_DIR"` on Linux.
+The benchmark calls the Functions search handler after app import, using a
+fake provider, synthetic caller headers and all 20 benign Czech context
+messages (2,017 body characters), then scores both sets. Load includes model
+library imports and integrity checks. Process peaks are cumulative. These
+single runs exclude the Functions host, platform startup, authentication and
+mailbox I/O. They exceed 512 MB even without those costs. Start with one
+Python worker, small pages and measure with actual host overhead, long mail,
+concurrency and cold starts before sizing; **no Flex tier was tested here**.
 
 ### Daily quotas
 
@@ -419,8 +467,7 @@ detector costs. Only aggregate counters and a dated hash key are stored.
   or equivalent. Replicas use [conditional writes](https://learn.microsoft.com/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations)
   with ETags and exclusive creation. Use the same container and mailbox ID on
   all replicas. Bicep creates this container and supports `dailyOperations`,
-  `dailyMessages`, `dailyBytes` (zero omits a limit), and `contentSafetyEndpoint`
-  (empty omits detector configuration). Grant detector access separately.
+  `dailyMessages`, `dailyBytes` (zero omits a limit).
 - Local: `MAIL_QUOTA_DB` must name a durable SQLite file on a writable private
   volume. Mount its directory, including journal files, for the non-root UID.
   Concurrent processes on one host must share that database and filesystem
@@ -540,6 +587,8 @@ API; use the API client ID as audience, not the guard's outbound identity.
    ID in comma-separated `ALLOWED_CALLER_OBJECT_IDS`. This is **not** independent
    token validation. Do not use the Functions host as a standalone server.
 4. Build with Python and `uv`, and deploy the [prebuilt package](https://learn.microsoft.com/azure/azure-functions/python-build-options#local-build).
+   The example below builds the **small** package. For [embedded inspection](#optional-prompt-inspection),
+   add `--horizon "$MODEL_DIR"` and deploy `dist/guard-horizon.zip` instead.
    These example commands assume an authenticated Azure CLI and environment
    variables for your approved simple package index, resource group and app:
 

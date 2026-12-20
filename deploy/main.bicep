@@ -15,8 +15,9 @@ param backend string
 param endpoint string
 param imapHost string = 'imap.seznam.cz'
 param allowAttachments bool = false
-@description('Optional Azure AI Content Safety endpoint. Grant the app identity Cognitive Services User separately.')
-param contentSafetyEndpoint string = ''
+@description('Empty keeps the package default. Use embedded only with a private --horizon build.')
+@allowed(['', 'off', 'embedded'])
+param detector string = ''
 @minValue(0)
 param dailyOperations int = 0
 @minValue(0)
@@ -106,16 +107,13 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'MAIL_MAX_AGE_DAYS', value: string(maxAgeDays) }
         { name: 'MAIL_QUOTA_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-quotas' }
       ], providerSettings,
+        empty(detector) ? [] : [{ name: 'MAIL_DETECTOR', value: detector }],
         empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }
           { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
           { name: 'MAIL_APPROVAL_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-approvals' }
           { name: 'MAIL_EXCEPTION_MAX_DAYS', value: string(exceptionMaxDays) }
           { name: 'MAIL_EXCEPTION_MAX_RESULTS', value: string(exceptionMaxResults) }
-        ],
-        empty(contentSafetyEndpoint) ? [] : [
-          { name: 'MAIL_DETECTOR', value: 'azure' }
-          { name: 'MAIL_CONTENT_SAFETY_ENDPOINT', value: contentSafetyEndpoint }
         ],
         dailyOperations > 0 ? [{ name: 'MAIL_DAILY_OPERATIONS', value: string(dailyOperations) }] : [],
         dailyMessages > 0 ? [{ name: 'MAIL_DAILY_MESSAGES', value: string(dailyMessages) }] : [],

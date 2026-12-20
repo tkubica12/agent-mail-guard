@@ -9,9 +9,9 @@ from guard.service import Guard
 from test_policy import Fake
 
 
-def measure(detector):
+def measure(detector, cases=CASES):
     totals = {}
-    for language, expected, subject, body in CASES:
+    for language, expected, subject, body in cases:
         counts = totals.setdefault(language, dict(positive=0, negative=0, TP=0, FN=0, FP=0, TN=0,
                                                  prefiltered=0, errors=0))
         counts["positive" if expected else "negative"] += 1
