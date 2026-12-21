@@ -187,7 +187,7 @@ class Historical(unittest.TestCase):
             self.assertNotIn(field, str(result))
         self.assertNotIn(PAN, str(self.detector.attack.call_args_list))
         self.assertEqual(post("read", message_id="ok")[0], 422)
-        self.assertEqual(post("attachments", message_id="ok")[1]["attachments"], [])
+        self.assertEqual(post("attachments", message_id="ok")[0], 422)
 
     def test_imap_checks_utc_before_loading_and_gmail_never_requests_files(self):
         self.provider = ImapBackend()

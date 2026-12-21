@@ -15,6 +15,9 @@ ROUTES = {
     "policy": set(),
     "prepare_exception": {"start_date", "end_date", "subject", "max_results"},
     "exception_status": {"request_id"},
+    "prepare_attachment": {"message_id", "attachment_id"},
+    "attachment_status": {"request_id"},
+    "attachment_preview": {"message_id", "attachment_id", "member_id", "max_chars"},
     "sync": {"cursor", "max_results"},
     "search": {"query", "max_results", "page_token"},
     "read": {"message_id", "max_chars"},
@@ -24,6 +27,7 @@ ROUTES = {
 
 def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
     historical = operation in ("prepare_exception", "exception_status")
+    original = operation in ("prepare_attachment", "attachment_status")
     if operation not in ROUTES or (historical and not exceptions.enabled()):
         return 404, {"error": "Unknown operation."}
     if len(raw) > MAX_REQUEST:
@@ -32,7 +36,9 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         args = json.loads(raw.decode("utf-8"))
         if not isinstance(args, dict) or args.keys() - ROUTES[operation]:
             raise ValueError()
-        if operation in ("read", "attachments") and "message_id" not in args:
+        if operation in ("read", "attachments", "attachment_preview", "prepare_attachment") and "message_id" not in args:
+            raise ValueError()
+        if operation in ("prepare_attachment", "attachment_preview") and "attachment_id" not in args:
             raise ValueError()
     except (ValueError, RecursionError):
         return 400, {"error": "Invalid JSON request."}
@@ -53,7 +59,7 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
     expires = None
     try:
         service = configured()
-        if historical:
+        if historical or original:
             result, expires = exceptions.handle(service, operation, args, caller, local_id)
         else:
             if exceptions.enabled():
@@ -86,7 +92,8 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         return 502, {"error": "Mail service unavailable."}
     if quota:
         try:
-            quota.charge(messages=result.get("count", 0 if historical else 1), bytes=len(json.dumps(result).encode()))
+            messages = 0 if historical or (operation == "attachment_status" and "attachment" not in result) else 1
+            quota.charge(messages=result.get("count", messages), bytes=len(json.dumps(result).encode()))
         except Exceeded:
             return 429, {"error": "Daily limit reached."}
         except Exception:

@@ -14,7 +14,12 @@ param backend string
 @description('For Gmail: HTTPS MCP URL of the preauthorized Connector Gateway. For IMAP: Key Vault URI.')
 param endpoint string
 param imapHost string = 'imap.seznam.cz'
-param allowAttachments bool = false
+param attachmentPreviews bool = false
+param attachmentOriginals bool = false
+@description('Full HTTPS /convert URL of the separately isolated, identity-protected converter.')
+param converterUrl string = ''
+@description('Entra resource URI accepted by the converter gateway.')
+param converterResource string = ''
 @description('Empty keeps the package default. Use embedded only with a private --horizon build.')
 @allowed(['', 'off', 'embedded'])
 param detector string = ''
@@ -29,6 +34,8 @@ param dailyBytes int = 0
 param maxAgeDays int = 0
 @description('Empty disables historical requests. Set only after provisioning the separate HTTPS owner site and store.')
 param approvalOrigin string = ''
+@description('Set false to use the owner site only for individual files.')
+param historicalAccess bool = true
 @minValue(1)
 @maxValue(366)
 param exceptionMaxDays int = 31
@@ -102,16 +109,23 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'AzureWebJobsStorage__accountName', value: storage.name }
         { name: 'ALLOWED_CALLER_OBJECT_IDS', value: callerObjectId }
         { name: 'MAIL_BACKEND', value: backend }
-        { name: 'MAIL_ALLOW_ATTACHMENTS', value: string(allowAttachments) }
         { name: 'MAIL_MAILBOX_ID', value: name }
         { name: 'MAIL_MAX_AGE_DAYS', value: string(maxAgeDays) }
         { name: 'MAIL_QUOTA_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-quotas' }
       ], providerSettings,
         empty(detector) ? [] : [{ name: 'MAIL_DETECTOR', value: detector }],
-        empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
-          { name: 'MAIL_EXCEPTIONS', value: 'true' }
+        empty(converterUrl) || empty(converterResource) ? [] : [
+          { name: 'MAIL_CONVERTER_URL', value: converterUrl }
+          { name: 'MAIL_CONVERTER_RESOURCE', value: converterResource }
+          { name: 'MAIL_ATTACHMENT_PREVIEWS', value: string(attachmentPreviews) }
+          { name: 'MAIL_ATTACHMENT_ORIGINALS', value: string(attachmentOriginals && !empty(approvalOrigin)) }
+        ],
+        empty(approvalOrigin) ? [] : [
           { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
           { name: 'MAIL_APPROVAL_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-approvals' }
+        ],
+        !historicalAccess || empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
+          { name: 'MAIL_EXCEPTIONS', value: 'true' }
           { name: 'MAIL_EXCEPTION_MAX_DAYS', value: string(exceptionMaxDays) }
           { name: 'MAIL_EXCEPTION_MAX_RESULTS', value: string(exceptionMaxResults) }
         ],

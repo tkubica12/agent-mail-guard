@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
-from .sanitizer import normalize
+from .sanitizer import fold, normalize
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 IGNORE = set("head title script style template iframe object audio video canvas svg math form button select textarea noscript".split())
@@ -69,6 +69,13 @@ class _Document(HTMLParser):
         )
 
     def table(self, node):
+        def header_text(cell):
+            if isinstance(cell, str):
+                return cell
+            if cell.tag == "table" or not self.visible(cell):
+                return ""
+            return "".join(header_text(child) for child in cell.children)
+
         def rows(parent):
             for child in parent.children:
                 if not isinstance(child, Node) or not self.visible(child):
@@ -79,11 +86,15 @@ class _Document(HTMLParser):
                     yield from rows(child)
 
         grid = list(rows(node))
-        if (len(grid) < 2 or len(grid[0]) < 2 or not any(c.tag == "th" for c in grid[0])
-                or node.attrs.get("role") in {"presentation", "none"}
-                or any(len(row) != len(grid[0]) for row in grid)
+        if (len(grid) < 2 or len(grid[0]) < 2 or any(len(row) != len(grid[0]) for row in grid)
                 or any({"rowspan", "colspan"} & c.attrs.keys() for row in grid for c in row)):
             return None
+        # Some parcel notices use layout cells for headers. Losing column
+        # boundaries here would associate the PIN with the tracking column.
+        if not any(c.tag == "th" for c in grid[0]) or node.attrs.get("role") in {"presentation", "none"}:
+            if not any(re.search(r"\b(?:pin|heslo|vyzved\w*|pickup|locker|qr)\b", fold(header_text(c)))
+                       for c in grid[0]):
+                return None
         lines = []
         for row in grid:
             values = [" ".join(self.render(c).split()).replace("|", r"\|") for c in row]

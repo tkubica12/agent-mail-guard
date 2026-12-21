@@ -63,6 +63,94 @@ class Mailbox:
         return "OK", result
 
 
+class ParcelDelivery(unittest.TestCase):
+    def test_instructions_are_not_credentials(self):
+        for text, hint in [
+            ("PIN vám přijde v SMS. Číslo zásilky 72359173.", "SMS"),
+            ("PIN je ve zprávě SMS. Balík 42921.", "SMS"),
+            ("Kód pro vyzvednutí obdržíte v SMS.", "SMS"),
+            ("PIN najdete v aplikaci.", "app"),
+            ("Kód k vyzvednutí naleznete v mobilní aplikaci.", "app"),
+            ("Z-BOX otevřete jen pomocí aplikace.", "app"),
+            ("Vyzvedávací kód bude k dispozici později.", "Follow the carrier"),
+            ("Your pickup PIN will be sent by SMS. Tracking 8391334.", "SMS"),
+            ("Open the locker with the carrier app.", "app"),
+            ("PIN is in the app. Tracking code ZZ8921.", "app"),
+        ]:
+            mail = EmailMessage()
+            mail["Subject"] = "Delivery"
+            mail.set_content(text)
+            imap, gmail = ImapBackend(), GmailBackend("https://example.org")
+            with patch.object(imap, "_connect", return_value=nullcontext(Mailbox(mail.as_bytes()))), \
+                    patch.object(gmail.client, "call", return_value=dict(Id="abc", Subject="Delivery", Body=text)):
+                for provider, key in ((imap, _encode_id("INBOX", 3, 7)), (gmail, "abc")):
+                    with self.subTest(text=text, provider=type(provider).__name__):
+                        result = Guard(provider).read(key)
+                        self.assertEqual(result["body"], text)
+                        self.assertIn(hint, result["pickup_note"])
+                        self.assertNotIn("original delivery notice", result["pickup_note"])
+
+    def test_tracking_not_collection_across_providers(self):
+        for subject, body, secret, public in [
+            ("Zásilka X706021", "Z-BOX Příčná 4, do 2. 5. PIN: 305821, objednávka 735281", "305821",
+             ["X706021", "Příčná 4", "2. 5.", "735281"]),
+            ("Parcel 837261", "Tracking code: TR400783 | Pickup code: AB73C | locker 25", "AB73C",
+             ["837261", "TR400783", "locker 25"]),
+            ("Zásilka 500201 připravena", "Heslo pro vyzvednutí: 500201. Brno, 10:00", "500201", ["Brno", "10:00"]),
+            ("Zásilka připravena", "<table><tr><th>Objednávka</th><th>PIN</th><th>Adresa</th></tr>"
+             "<tr><td>9473016</td><td>953017</td><td>Příčná 11</td></tr></table>", "953017", ["9473016", "Příčná 11"]),
+            ("Delivery", "Shipment 923205 ready. Open locker: https://example.org/unlock/737551", "737551", ["923205"]),
+            ("Parcel", "Tracking 836723. QR code: 300872. Repeat 300872", "300872", ["836723"]),
+            ("Zásilka", '<table role="presentation"><tr><td>Tracking</td><td><b>PIN:</b></td><td>Místo</td></tr>'
+             "<tr><td>TR018231</td><td>454447</td><td>Brno</td></tr></table>", "454447", ["TR018231", "Brno"]),
+            ("Parcel", "Use 62487 to open your locker. Tracking: TR55021", "62487", ["TR55021"]),
+            ("Heslo pro vyzvednutí: 653872", "Balík 7713312, do 10:00", "653872", ["7713312", "10:00"]),
+            ("Z-box", "PIN pro otevření Z-BOXu je 4670. Zásilka Z8352581", "4670", ["Z8352581"]),
+            ("Parcel", "Pickup PIN: 391278! Repeat 391278. Tracking T73728.", "391278", ["T73728"]),
+            ("Parcel", "Open the locker with code A123B. Tracking T80541.", "A123B", ["T80541"]),
+            ("Zásilka", "Přístup do boxu: https://example.org/a/293118. Zásilka 82557.", "293118", ["82557"]),
+            ("Zásilka", "Zásilka 834917. PIN je v SMS: 738122.", "738122", ["834917"]),
+            ("Zásilka 73467", "Heslo pro vyzvednutí vaší zásilky je 498127.", "498127", ["73467"]),
+            ("Zásilka 73467", "Pro otevření boxu zadejte 498127.", "498127", ["73467"]),
+            ("Zásilka 73467", "QR kód pro vyzvednutí: 498127.", "498127", ["73467"]),
+            ("Zásilka 73467", "Vyzvedávací kód (PIN): 498127.", "498127", ["73467"]),
+            ("Parcel 73467", "Your collection code for this parcel is 498127.", "498127", ["73467"]),
+        ]:
+            mail = EmailMessage()
+            mail["Subject"] = subject
+            mail.set_content(body, subtype="html")
+            mail.add_attachment(b"file", maintype="application", subtype="pdf", filename=secret + ".pdf")
+            imap, gmail = ImapBackend(), GmailBackend("https://example.org")
+            data = dict(Id="abcd1234567890", Subject=subject, Body=body, LabelIds=[secret],
+                        Attachments=[dict(Name=secret + ".pdf", ContentType="application/pdf", ContentBytes="ZmlsZQ==")])
+            with patch.object(imap, "_connect", return_value=nullcontext(Mailbox(mail.as_bytes()))), \
+                    patch.object(gmail.client, "call", side_effect=lambda op, args: (
+                        dict(Emails=[data]) if op == "gmail_SearchEmails" else data)):
+                for provider in (imap, gmail):
+                    with self.subTest(body=body, provider=type(provider).__name__):
+                        guard = Guard(provider, Policy(attachments=True, original_links=True))
+                        row = guard.search(max_results=1)["emails"][0]
+                        message = guard.read(row["id"])
+                        self.assertIn("pickup_note", row)
+                        self.assertNotIn("original_url", message)
+                        self.assertNotIn(secret, str([row, message, guard.attachments(row["id"])]))
+                        for value in public:
+                            self.assertIn(value, message["subject"] + message["body"])
+
+    def test_no_parcel_exception_for_authentication_or_denied_text(self):
+        for extra in ("OTP: 321987", "Reset your password", "Your verification code is 345189",
+                      "Přihlášení do aplikace", "Account recovery", "Restricted phrase",
+                      "PIN najdete v SMS. OTP: 246866",
+                      "Přihlašovací PIN: 938421", "Pickup code is the tracking number.",
+                      "Použijte číslo zásilky jako PIN.", "Use the tracking number as your pickup code."):
+            mail = EmailMessage()
+            mail.set_content("Zásilka 83012. PIN: 551304. " + extra)
+            imap = ImapBackend()
+            with patch.object(imap, "_connect", return_value=nullcontext(Mailbox(mail.as_bytes()))):
+                guard = Guard(imap, Policy(deny=("restricted phrase",)))
+                self.assertEqual(guard.search()["withheld"], 2)
+
+
 class IMAP(unittest.TestCase):
     def test_command_allowlist(self):
         client = object.__new__(ReadOnlyIMAP)
@@ -130,7 +218,7 @@ class IMAP(unittest.TestCase):
             self.assertEqual(service.search("", 1, "1")["emails"][0]["id"], _encode_id("INBOX", 3, 5))
             files = service.attachments(msg["id"])
             self.assertEqual(files["attachments"][0]["name"], "notice.pdf")
-            self.assertEqual(files["skipped"][0]["reason"], "embedded email")
+            self.assertEqual(files["attachments"][1]["status"], "unsupported")
             mailbox.size += 1
             self.assertTrue(service.read(msg["id"])["security_withheld"])
             mailbox.size = 41 * 1024**2
@@ -220,7 +308,7 @@ class Gateway(unittest.TestCase):
             self.assertEqual(guard.read("abc1")["body"], "Visit catalog")
             files = guard.attachments("abc1")
             self.assertEqual(files["attachments"][0]["size"], 4)
-            self.assertEqual(files["skipped"][0]["reason"], "embedded email")
+            self.assertEqual(files["attachments"][1]["status"], "unsupported")
             self.assertEqual(len(calls), 6)
             self.assertRaises(ValueError, guard.provider.client.call, "unknown", {})
 

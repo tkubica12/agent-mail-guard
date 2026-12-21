@@ -1,4 +1,4 @@
-"""One private, conditionally updated record per mailbox. No mail or tokens."""
+"""One conditionally updated approval per mailbox. No bodies, files or tokens."""
 
 import hashlib
 import hmac
@@ -121,13 +121,15 @@ class Approvals:
 
         self._update(finish)
 
-    def claim(self, caller, request_id):
+    def claim(self, caller, request_id, *, operation="history"):
         scope = None
 
         def take(item, now, issued):
             nonlocal scope
             if (not item or item["origin"] != self.origin or item["caller"] != digest(caller)
                     or item["id"] != request_id):
+                raise Unavailable()
+            if item["status"] in ("pending", "approved") and item["scope"].get("operation", "history") != operation:
                 raise Unavailable()
             if item["status"] == "approved":
                 scope = item["scope"]

@@ -122,8 +122,10 @@ def _message(data: dict, with_attachments: bool = False) -> Message:
     for item in data.get("Attachments") or []:
         mime = (item.get("ContentType") or "").partition(";")[0].strip().lower()
         content = b""
-        if with_attachments and not mime.startswith("message/"):
-            content = base64.b64decode(item["ContentBytes"], validate=True)
+        if with_attachments and not mime.startswith("message/") and not item.get("IsTruncated"):
+            content = base64.b64decode(item.get("ContentBytes") or "", validate=True)
+            if item.get("Size") is not None and int(item["Size"]) != len(content):
+                content = b""
         files.append(Attachment(item.get("Name") or "", mime, content,
                                 bool(item.get("ContentId") or item.get("IsInline")) and mime.startswith("image/")))
     return Message(

@@ -19,14 +19,14 @@
   </header>
   <main>
     {% if view == 'login' %}
-      <h1>{{ t('Přístup ke starší poště', 'Access to older mail') }}</h1>
+      <h1>{{ t('Schválení přístupu k poště', 'Review mail access') }}</h1>
       <p>{{ t('Přihlaste se jako vlastník schránky. Přihlášení samo o sobě agentovi přístup nedá.',
                'Sign in as the mailbox owner. Signing in does not grant the agent access.') }}</p>
       <a class="primary" href="/login">{{ t('Přihlásit se přes Google', 'Sign in with Google') }}</a>
     {% elif view == 'code' %}
       <h1>{{ t('Zadejte kód žádosti', 'Enter the request code') }}</h1>
-      <p id="hint">{{ t('Použijte osm znaků z konverzace, ve které jste požádali o hledání. Kód platí pět minut a pouze zobrazí podrobnosti.',
-                       'Use the eight characters from the conversation where you requested the search. The code lasts five minutes and only shows the details.') }}</p>
+      <p id="hint">{{ t('Použijte osm znaků z konverzace, ve které jste požádali o hledání nebo o soubor. Kód platí pět minut a pouze zobrazí podrobnosti.',
+                       'Use the eight characters from the conversation where you requested a search or a file. The code lasts five minutes and only shows the details.') }}</p>
       <form action="/review" method="post">
         {{ csrf() }}
         <label for="code">{{ t('Kód žádosti', 'Request code') }}</label>
@@ -53,6 +53,23 @@ APPROVAL_PUBLIC_KEY={{ public_key }}</pre>
       <h1>{{ t('Vytvořte přístupový klíč', 'Create a passkey') }}</h1>
       <p>{{ t('Použijte vlastní důvěryhodné zařízení mimo dosah agenta.', 'Use your own trusted device outside the agent’s control.') }}</p>
     {% elif view == 'review' %}
+      {% if scope.operation == 'attachment' %}
+      <h1>{{ t('Předat agentovi originál jedné přílohy?', 'Give the agent one original file?') }}</h1>
+      <p><strong>{{ t('Soubor nebude maskovaný.', 'The file will not be redacted.') }}</strong>
+        {{ t('Může obsahovat soukromé údaje, skrytý obsah nebo škodlivý kód. Pokud jste o tento soubor nežádali, žádost zamítněte.',
+             'It can contain private data, hidden content or malware. Deny this request if you did not ask for this file.') }}</p>
+      <dl>
+        <dt>{{ t('Schránka', 'Mailbox') }}</dt><dd>{{ mailbox }}</dd>
+        <dt>{{ t('Soubor', 'File') }}</dt><dd><bdi>{{ scope.name }}</bdi><small>{{ t('Příloha č.', 'Attachment #') }} {{ scope.index }}</small></dd>
+        <dt>{{ t('Typ a velikost', 'Type and size') }}</dt><dd>{{ scope.format|upper }} · {{ scope.size }} B<small>{{ scope.content_type }}</small></dd>
+        <dt>{{ t('Zpráva', 'Message') }}</dt><dd><bdi>{{ scope.subject }}</bdi><small><bdi>{{ scope.sender }}</bdi></small><small>{{ scope.date or '' }}</small></dd>
+        <dt>ID {{ t('zprávy', 'of message') }}</dt><dd><small>{{ scope.message_id }}</small></dd>
+        <dt>SHA-256</dt><dd><small>{{ scope.sha256 }}</small></dd>
+        <dt>{{ t('Platí do', 'Expires') }}</dt><dd><time datetime="{{ expires }}">{{ expires[:10] }} {{ expires[11:19] }} UTC</time></dd>
+      </dl>
+      <p>{{ t('Jen jedno stažení tohoto souboru. Žádné další přílohy ani přístup ke starší poště.',
+               'One download of this exact file. No other attachments or access to older mail.') }}</p>
+      {% else %}
       <h1>{{ t('Povolit jedno hledání a čtení?', 'Allow one search and read?') }}</h1>
       <p>{{ t('Agent dostane text odpovídajících zpráv. Pokud jste o toto hledání nepožádali, žádost zamítněte.',
                'The agent will receive matching message text. Deny this request if you did not ask for this search.') }}</p>
@@ -67,13 +84,14 @@ APPROVAL_PUBLIC_KEY={{ public_key }}</pre>
       </dl>
       <p>{{ t('Bez příloh. Ostatní filtry, maskování a limity zůstávají v platnosti.',
                'No attachments. Other filters, masking and quotas still apply.') }}</p>
+      {% endif %}
     {% elif view == 'approved' %}
       <h1>{{ t('Schváleno jednorázově', 'Approved once') }}</h1>
       <p>{{ t('Agent může vyzvednout výsledek jen do konce původní platnosti žádosti.',
                'The agent can collect the result only before the original deadline.') }}</p>
     {% elif view == 'denied' %}
       <h1>{{ t('Žádost zamítnuta', 'Request denied') }}</h1>
-      <p>{{ t('Agent nedostal přístup ke starší poště.', 'The agent was not granted access to older mail.') }}</p>
+      <p>{{ t('Agent nezískal požadovaný přístup.', 'The agent was not granted the requested access.') }}</p>
     {% else %}
       <h1>{{ t('Ověření se nezdařilo', 'Verification failed') }}</h1>
       <p role="alert">{{ t('Zkontrolujte přihlášení, kód a dobu platnosti. Při nejistém výsledku ověřte stav žádosti.',

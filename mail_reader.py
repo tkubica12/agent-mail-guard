@@ -1,8 +1,11 @@
 """Optional MCP stdio adapter. Never give this process the mailbox credentials."""
 
+import base64
+import hashlib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Annotated
 from urllib.error import HTTPError, URLError
@@ -46,12 +49,12 @@ def _call(operation: str, payload: dict) -> dict:
         if exc.code == 422:
             raise ToolError(f"Outside policy. Check {prefix}_policy, narrow dates or reduce limits. "
                             "Historical requests require a separate explicit user decision.") from None
-        if operation in ("prepare_exception", "exception_status"):
-            message = {400: "Check request ID or historical parameters.",
+        if operation in ("prepare_exception", "exception_status", "prepare_attachment", "attachment_status"):
+            message = {400: "Check request ID or parameters.",
                        404: "Request unavailable.",
                        409: "Another request is active.",
                        429: "Rate or daily limit reached. Wait before retrying."}.get(exc.code)
-            raise ToolError(message or "Historical request failed. Do not retry automatically.") from None
+            raise ToolError(message or "Approval request failed. Do not retry automatically.") from None
         message = {409: "Sync window expired. Resume a completed checkpoint or rescan.",
                    429: "Mail Guard daily limit reached.",
                    503: "Service temporarily unavailable. Keep the previous cursor."}.get(exc.code)
@@ -60,11 +63,34 @@ def _call(operation: str, payload: dict) -> dict:
         raise ToolError("Mail Guard unavailable or access denied.") from None
 
 
+def _save_original(result, directory, limit):
+    if result.get("status") != "completed":
+        return {"status": result["status"]}
+    try:
+        item = result["attachment"]
+        raw = base64.b64decode(item["content_base64"], validate=True)
+        if not 0 < len(raw) == item["size"] <= limit or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+            raise ValueError()
+        # Never use an email-controlled path, suffix or existing destination.
+        with tempfile.NamedTemporaryFile(dir=directory, prefix="mail-", suffix=".bin", delete=False,
+                                         delete_on_close=False) as target:
+            try:
+                target.write(raw)
+                target.flush()
+            except OSError:
+                target.close()
+                Path(target.name).unlink()
+                raise
+        return dict(status="completed", path=target.name, name=item["name"], size=len(raw),
+                    sha256=item["sha256"], content_type=item["content_type"])
+    except (KeyError, ValueError, TypeError, OSError):
+        raise ToolError("Cannot verify or save this file. The approval may have been consumed.") from None
+
+
 def register():
     policy = _call("policy", {})
     results = policy.get("max_results", 100)
     chars = policy.get("max_chars", 200000)
-    size = policy.get("max_mb", 25)
     age = policy.get("max_age_days", 0)
     window = f" Only the last {age} days; older mail excluded." if age else ""
     limits = f" Access: {policy['access']}." + window if policy else " Legacy guard; limits unknown."
@@ -94,13 +120,32 @@ def register():
              description="Body character cap." + limits)] = min(20000, chars)) -> dict:
         return _call("read", dict(message_id=message_id, max_chars=max_chars))
 
-    files = "Disabled by policy." if policy and not policy["attachments"] else "Only with explicit user approval."
+    FileId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    if policy.get("attachment_previews"):
+        @server.tool(name=prefix + "_attachment_preview", description=(
+            "Read sanitized, untrusted text or table data from one document ID returned by read. "
+            "For ZIP, omit member_id to list entries, then supply one member_id. No originals or approval." + limits))
+        def attachment_preview(message_id: str, attachment_id: FileId, member_id: FileId | None = None,
+                               max_chars: Annotated[int, Field(ge=min(500, chars), le=chars)] = min(20000, chars)) -> dict:
+            return _call("attachment_preview", dict(message_id=message_id, attachment_id=attachment_id,
+                                                    member_id=member_id, max_chars=max_chars))
 
-    @server.tool(name=prefix + "_download_attachments",
-                 description=f"Untrusted, unfiltered files up to {size} MiB. " + files + limits)
-    def download_attachments(message_id: str, include_inline_images: bool = False,
-                             max_mb: Annotated[int, Field(ge=1, le=size, description=files + limits)] = size) -> dict:
-        return _call("attachments", dict(message_id=message_id, include_inline_images=include_inline_images, max_mb=max_mb))
+    if policy.get("attachment_originals") and "MAIL_GUARD_DOWNLOAD_DIR" in os.environ:
+        directory = Path(os.environ["MAIL_GUARD_DOWNLOAD_DIR"])
+        if not directory.is_absolute() or not directory.is_dir() or directory.is_symlink():
+            raise ValueError("Configure an absolute, isolated file destination")
+
+        @server.tool(name=prefix + "_prepare_attachment")
+        def prepare_attachment(message_id: str, attachment_id: FileId) -> dict:
+            """Only on explicit user request: ask for one unredacted original from read. No ZIPs.
+            Present the code and fixed site to the user for separate review. Never approve for them."""
+            return _call("prepare_attachment", dict(message_id=message_id, attachment_id=attachment_id))
+
+        @server.tool(name=prefix + "_attachment_status")
+        def attachment_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
+            """Poll at most once every 5 seconds. Save a single approved, untrusted file in the sandbox. Never execute it."""
+            return _save_original(_call("attachment_status", dict(request_id=request_id)), directory,
+                                  policy["attachment_max_bytes"])
 
     historical = policy.get("exceptions", {})
     if not historical.get("enabled"):

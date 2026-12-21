@@ -42,6 +42,21 @@ def attachments(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "attachments")
 
 
+@app.route(route="attachment_preview", methods=["POST"])
+def attachment_preview(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "attachment_preview")
+
+
+@app.route(route="prepare_attachment", methods=["POST"])
+def prepare_attachment(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "prepare_attachment")
+
+
+@app.route(route="attachment_status", methods=["POST"])
+def attachment_status(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "attachment_status")
+
+
 @app.route(route="policy", methods=["POST"])
 def policy(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "policy")

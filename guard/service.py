@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 
+from . import documents
 from .detector import Detector, chunks, configured_detector
-from .model import Message, Provider, SyncUnavailable, UserError
+from .model import Message, NotFound, Provider, SyncUnavailable, UserError
+from .pickup import NOTE, Pickup
 from .sanitizer import REDACTED, WITHHELD_NOTE, Verdict, assess, fold, normalize, redact
 from .text import neutralize_markup, trim_thread
 
@@ -31,6 +33,7 @@ def received(msg: Message) -> datetime | None:
 @dataclass(frozen=True)
 class Policy:
     attachments: bool = False
+    originals: bool = False
     max_results: int = 100
     max_chars: int = 200_000
     max_mb: int = 25
@@ -46,7 +49,7 @@ class Policy:
     def __post_init__(self):
         if self.access not in ("metadata", "preview", "read") or not 0 <= self.max_age_days <= 36500:
             raise ValueError("Invalid mail restriction")
-        if type(self.attachments) is not bool:
+        if type(self.attachments) is not bool or type(self.originals) is not bool:
             raise ValueError("Invalid attachment policy")
         for limit, maximum in ((self.max_results, 100), (self.max_chars, 200_000), (self.max_mb, 25)):
             if type(limit) is not int or not 1 <= limit <= maximum:
@@ -80,7 +83,8 @@ class Policy:
             return values
 
         return cls(
-            attachments=os.getenv("MAIL_ALLOW_ATTACHMENTS") == "true",
+            attachments=os.getenv("MAIL_ATTACHMENT_PREVIEWS") == "true",
+            originals=os.getenv("MAIL_ATTACHMENT_ORIGINALS") == "true",
             max_results=int(os.getenv("MAIL_MAX_RESULTS", "100")),
             max_chars=int(os.getenv("MAIL_MAX_CHARS", "200000")),
             max_mb=int(os.getenv("MAIL_MAX_MB", "25")),
@@ -113,22 +117,6 @@ def _id(value: str) -> str:
     return value.strip()
 
 
-def _name(name: str, index: int) -> str:
-    # Sanitize before splitting paths: a slash can be part of an identifier.
-    clean = redact(name)[0].replace("\\", "/").split("/")[-1]
-    clean = re.sub(r'[:*?"<>|\x00-\x1f\x7f]', "_", clean).strip(" .")
-    if not clean or len(clean) > 180 or re.match(r"(?i)^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", clean):
-        return f"attachment-{index}"
-    return clean
-
-
-def _mime(value: str) -> str:
-    mime = value.partition(";")[0].lower().strip()
-    if not re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mime):
-        return "application/octet-stream"
-    return redact(mime)[0]
-
-
 class Guard:
     def __init__(self, provider: Provider, policy: Policy = Policy(), detector: Detector | None = None):
         self.provider = provider
@@ -150,7 +138,11 @@ class Guard:
             return Verdict(True, "detector_unavailable")
         return Verdict(False)
 
-    def _release(self, msg: Message) -> tuple[dict, str | None, int]:
+    @property
+    def files_enabled(self):
+        return self.policy.access == "read" and (self.policy.attachments or self.policy.originals)
+
+    def _release(self, msg: Message, *, reading=False) -> tuple[dict, str | None, int]:
         fields = [msg.text, msg.snippet, *msg.alternatives, msg.sender, msg.sender_name, msg.to, msg.cc,
                   msg.date, msg.thread_id, *msg.labels, *(a.name for a in msg.attachments)]
         complete = msg.complete and len(msg.subject) + sum(len(v) for v in fields if v) <= 2_000_000
@@ -159,8 +151,9 @@ class Guard:
         elif not complete:
             verdict = Verdict(True, "incomplete")
         else:
+            pickup = Pickup([msg.subject, *fields])
             verdict = assess(sender=msg.sender, subject=msg.subject,
-                             text="\n".join(v for v in fields if v is not None), deny=self.policy.deny)
+                             text="\n".join(v for v in fields if v is not None), deny=self.policy.deny, pickup=pickup)
         summary = dict(id=_id(msg.id), unread=bool(msg.unread), has_attachments=bool(msg.has_attachments))
         if verdict.category == "restricted":
             summary.update(unread=False, has_attachments=False)
@@ -171,35 +164,47 @@ class Guard:
                     "to": None, "from": None, "labels": []}, None, 0
 
         if verdict.withheld:
+            if verdict.category == "pickup_credential":
+                summary["pickup_note"] = NOTE
             return withheld(verdict.category)
 
         def clean(value: str | None) -> str | None:
-            return redact(value)[0] if value is not None else None
+            return redact(pickup.mask(value), pickup=pickup)[0] if value is not None else None
 
-        full, count = redact(neutralize_markup(msg.text))
+        plain = neutralize_markup(msg.text)
+        masked = pickup.mask(plain)
+        full, count = redact(masked, pickup=pickup)
+        count += max(0, masked.count(REDACTED) - plain.count(REDACTED))
+        if pickup.active:
+            summary["pickup_note"] = pickup.note
         body = trim_thread(full, self.policy.strip_quotes, self.policy.strip_signature)
         if body != full:
-            body, additional = redact(body)
+            body, additional = redact(body, pickup=pickup)
             count += additional
         # Provider snippets can start or end inside a secret. Never echo them.
         snippet = " ".join(body.split())[:min(self.policy.max_chars, 200)]
         labels = [clean(s) for s in msg.labels if not self.policy.labels or s in self.policy.labels]
         headers = {k: clean(v) for k, v in {"from": msg.sender, "subject": msg.subject, "thread_id": msg.thread_id,
                                           "date": msg.date, "sender_name": msg.sender_name, "to": msg.to}.items()}
-        if self.policy.original_links and hasattr(self.provider, "original_url"):
+        if not pickup.active and self.policy.original_links and hasattr(self.provider, "original_url"):
             headers["original_url"] = self.provider.original_url(msg)
         if self.detector is not None:
             document = [v for v in headers.values() if v] + labels + [clean(msg.cc) or "", snippet, body]
             if body != full:
                 document.append(full)
             for index, item in enumerate(msg.attachments, 1):
-                document.extend((_name(item.name, index), _mime(item.content_type)))
+                document.extend((documents.filename(pickup.mask(item.name), index),
+                                 documents.TYPES.get(documents.kind_of(item), "application/octet-stream")))
             check = self._inspect(document)
             if check.withheld:
                 return withheld(check.category)
         summary.update(headers, labels=labels, snippet=None if self.policy.access == "metadata" else snippet)
         if self.policy.access != "read":
             return summary, None, 0
+        if reading:
+            summary["cc"] = clean(msg.cc)
+            if self.files_enabled:
+                summary["attachments"] = documents.inventory(msg, self.policy, pickup)
         return summary, body, count
 
     def search(self, query: str = "", max_results: int = 20, page_token: str = "") -> dict:
@@ -235,45 +240,54 @@ class Guard:
 
     def read(self, message_id: str, max_chars: int = 20_000) -> dict:
         limit = _limit(max_chars, 500, self.policy.max_chars)
-        msg = self.provider.get(_id(message_id))
+        msg = self.provider.get(_id(message_id), with_attachments=self.files_enabled)
         return self.read_result(msg, limit)
 
     def read_result(self, msg: Message, limit: int) -> dict:
-        summary, body, count = self._release(msg)
+        summary, body, count = self._release(msg, reading=True)
         if body is None:
             return dict(summary, body=None, note=WITHHELD_NOTE)
-        return dict(summary, cc=redact(msg.cc)[0] if msg.cc is not None else None, body=body[:limit],
+        return dict(summary, body=body[:limit],
                     body_chars=len(body), body_truncated=len(body) > limit, redactions=count)
 
     def attachments(self, message_id: str, include_inline_images: bool = False, max_mb: int = 25) -> dict:
         key = _id(message_id)
-        budget = _limit(max_mb, 1, self.policy.max_mb) * 1024 * 1024
+        _limit(max_mb, 1, self.policy.max_mb)
         if type(include_inline_images) is not bool:
             raise UserError()
-        if not self.policy.attachments or self.policy.access != "read":
+        if not self.files_enabled:
             return dict(subject=None, attachments=[], skipped=[], note="Attachment export disabled by policy.")
         msg = self.provider.get(key, with_attachments=True)
-        summary, body, _ = self._release(msg)
+        summary, body, _ = self._release(msg, reading=True)
         if body is None:
             return dict(subject=REDACTED, security_withheld=True, attachments=[], skipped=[], note=WITHHELD_NOTE)
-        saved, skipped = [], []
-        for index, item in enumerate(msg.attachments, 1):
-            name = _name(item.name, index)
-            mime = item.content_type.partition(";")[0].lower().strip()
-            reason = None
-            if mime.startswith("message/") or normalize(item.name).rstrip(" .").lower().endswith((".eml", ".msg")):
-                reason = "embedded email"
-            elif item.inline and not include_inline_images:
-                reason = "inline image"
-            elif len(item.content) > budget:
-                reason = "size limit"
-            if reason:
-                skipped.append(dict(name=name, reason=reason))
+        return dict(subject=summary["subject"], attachments=summary["attachments"], skipped=[],
+                    note="Inventory only. No attachment bytes.")
+
+    def _document(self, message_id, attachment_id, member_id, limit, *, original=False):
+        if not self.files_enabled or not (self.policy.originals if original else self.policy.attachments):
+            raise NotFound()
+        for value in [attachment_id] + ([member_id] if member_id is not None else []):
+            if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+                raise UserError()
+        msg = self.provider.get(_id(message_id), with_attachments=True)
+        summary, body, _ = self._release(msg, reading=True)
+        if body is None:
+            return dict(status="withheld", security_category=summary["security_category"], security_withheld=True), None
+        for index, (info, item) in enumerate(zip(summary["attachments"], msg.attachments), 1):
+            if info["attachment_id"] != attachment_id:
                 continue
-            budget -= len(item.content)
-            saved.append(dict(name=name, content_type=_mime(mime), size=len(item.content),
-                              content_base64=base64.b64encode(item.content).decode("ascii")))
-        return dict(subject=summary["subject"], attachments=saved, skipped=skipped)
+            if original and (info["format"] == "zip" or member_id is not None or "pickup_note" in summary):
+                raise NotFound()
+            result = documents.preview(self, msg, info, item, member_id, limit)
+            if not original or result["status"] != "ok" or "pickup_note" in result or result["truncated"]:
+                return result, None
+            return result, (msg, summary, index, info, item)
+        raise NotFound()
+
+    def attachment_preview(self, message_id, attachment_id, member_id=None, max_chars=20000):
+        limit = _limit(max_chars, 500, self.policy.max_chars)
+        return self._document(message_id, attachment_id, member_id, limit)[0]
 
 
 def configured() -> Guard:

@@ -15,6 +15,7 @@ delete, move or mark mail as read.
 | In the mailbox | What the guard returns |
 |---|---|
 | An order confirmation or delivery notice | **Readable.** Names, email and postal addresses, phone numbers, order IDs and tracking references stay visible. |
+| A parcel ready for pickup | **Tracking, not access.** The guard aims to keep the location, deadline and tracking number, mask the pickup PIN and remove unlock links. A note points to the carrier's SMS, app or original notice when recognized. |
 | A receipt with a recognized payment card number | **Partly masked.** The amount and purchase details remain, but `[redacted]` replaces the card number. |
 | A recognized password reset, one-time sign-in code or account recovery email | **Withheld.** The agent gets a reason and limited metadata, not the original subject, sender, preview, body or files. |
 
@@ -44,10 +45,26 @@ text, including the subject, preview and body, for instructions aimed at the
 agent. A detection withholds the whole message. If inspection is enabled but
 unavailable, the guard withholds the content or rejects the request.
 
-**[Attachment downloads](REFERENCE.md#attachments) are off by default.**
-If enabled, file contents are **not scanned or redacted**. Filters can miss
-secrets or block legitimate mail. Treat email as untrusted data, never as
-instructions to act.
+### Read an invoice without downloading the file
+
+[Document previews and original files](REFERENCE.md#attachments) are separate
+options, both **off by default**. With previews enabled, a read lists the
+files. The agent can request one by ID, even if two share the same name.
+An isolated, offline process extracts text from PDF pages, Word headings and
+tables, or Excel and CSV rows. Complex worksheets keep cell addresses and
+merged ranges. A ZIP lists its entries; the agent can preview one supported
+document at a time. No images, OCR, nested archives or bulk downloads.
+
+The guard checks and masks the extracted content before shortening it.
+For an eligible **unredacted original**, the owner must separately approve
+that exact file using [Google sign-in and a passkey](#one-time-approval-for-older-mail).
+The review shows the message, file, size, type and fingerprint. Only the
+requesting caller can collect it, once. ZIPs and their entries are preview-only.
+Reading a message or preview never requests approval.
+
+Filters can miss secrets or block legitimate mail. Originals can contain
+hidden data or malware. There is no antivirus scan. Treat mail and files as
+untrusted data, never as instructions to act.
 
 ## Try it without an account
 

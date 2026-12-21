@@ -84,7 +84,8 @@ class Hosts(unittest.TestCase):
             self.assertEqual(function_app.search(request("other")).status_code, 403)
             self.assertEqual(function_app.search(request(provider="other")).status_code, 403)
             self.configure.assert_not_called()
-            for route in (function_app.prepare_exception, function_app.exception_status, function_app.policy):
+            for route in (function_app.prepare_exception, function_app.exception_status, function_app.policy,
+                          function_app.attachment_preview, function_app.prepare_attachment, function_app.attachment_status):
                 self.assertEqual(route(request("other")).status_code, 403)
                 self.assertEqual(route(request(provider="google")).status_code, 403)
             for route, body in [(function_app.policy, b"{}"), (function_app.search, b"{}"), (function_app.sync, b"{}"), (function_app.read, b'{"message_id":"abc"}'),
@@ -124,7 +125,7 @@ class Hosts(unittest.TestCase):
                 await session.initialize()
                 tools = (await session.list_tools()).tools
                 self.assertEqual({tool.name for tool in tools}, {"mail_search", "mail_sync", "mail_read",
-                                                               "mail_download_attachments", "mail_policy"})
+                                                               "mail_policy"})
                 for tool in tools:
                     args = {} if tool.name in {"mail_search", "mail_sync", "mail_policy"} else {"message_id": "abc"}
                     result = await session.call_tool(tool.name, args)
@@ -140,8 +141,6 @@ class Hosts(unittest.TestCase):
                         self.assertEqual(payload["emails"][0]["id"], "abc")
                     elif tool.name == "mail_read":
                         self.assertIn("Order 1034", payload["body"])
-                    else:
-                        self.assertEqual(payload["attachments"], [])
 
         try:
             with tempfile.TemporaryDirectory() as directory:

@@ -30,7 +30,9 @@ from webauthn.helpers import bytes_to_base64url as encode
 
 import local_server
 from approval_site import create_app
+from guard.model import Attachment, Message
 from guard.service import Guard, Policy
+from test_documents import CSV, parsed
 from test_exceptions import ORIGIN, REQUEST, fixture, post, settings
 
 
@@ -224,6 +226,90 @@ class Owner(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertTrue(response.get_body())
 
+    def test_file_review_rejects_missing_user_verification_and_denial(self):
+        self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="true")
+        self.provider.messages["a"] = Message("a", "Receipt", attachments=[Attachment("bill.csv", "text/csv", CSV)])
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        self.login()
+        key = post("read", message_id="a")[1]["attachments"][0]["attachment_id"]
+        for deny in (True, False):
+            request = post("prepare_attachment", message_id="a", attachment_id=key)[1]
+            page = self.form("/review", code=request["user_code"])
+            self.assertIn("Soubor nebude maskovaný", page.text)
+            args = options(page)
+            self.assertEqual(args["userVerification"], "required")
+            challenge = args["challenge"]
+            if deny:
+                self.assertEqual(self.form("/deny", challenge=challenge).status_code, 200)
+            else:
+                response = self.key.response(challenge, uv=False)
+                self.assertEqual(self.form("/approve", challenge=challenge, credential=response).status_code, 403)
+            self.assertEqual(post("attachment_status", request_id=request["request_id"])[1], dict(status="denied"))
+
+    def test_stdio_file_preview_and_one_verified_original(self):
+        self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false",
+                        MAIL_ATTACHMENT_PREVIEWS="true", MAIL_ATTACHMENT_ORIGINALS="true")
+        self.provider.messages["a"] = Message("a", "Receipt", "desk@example.org", attachments=[
+            Attachment("bill.csv", "text/csv", b"other,total\npaper,10"), Attachment("bill.csv", "text/csv", CSV)])
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        token = secrets.token_urlsafe()
+        path = Path(self.tmp) / "bearer"
+        path.write_text(token)
+        downloads = Path(self.tmp) / "sandbox"
+        downloads.mkdir()
+        server = create_server(local_server.application(token.encode()), host="127.0.0.1", port=0)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+
+        async def exercise():
+            params = StdioServerParameters(command=sys.executable,
+                args=[str(Path(__file__).resolve().parents[1] / "mail_reader.py")],
+                env={"MAIL_GUARD_URL": f"http://127.0.0.1:{server.effective_port}", "MAIL_TOKEN_FILE": str(path),
+                     "MAIL_GUARD_DOWNLOAD_DIR": str(downloads)})
+            async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                tools = {t.name for t in (await session.list_tools()).tools}
+                self.assertNotIn("mail_download_attachments", tools)
+                self.assertNotIn("mail_prepare_exception", tools)
+
+                async def call(name, **args):
+                    result = await session.call_tool("mail_" + name, args)
+                    self.assertFalse(result.is_error, str(result.content))
+                    self.assertNotIn("content_base64", str(result.content))
+                    return json.loads(result.content[0].text)
+
+                items = (await call("read", message_id="a"))["attachments"]
+                args = dict(message_id="a", attachment_id=items[1]["attachment_id"])
+                self.assertIn("Čaj", str(await call("attachment_preview", **args)))
+                self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
+                request = await call("prepare_attachment", **args)
+                key = dict(request_id=request["request_id"])
+                self.assertEqual(await call("attachment_status", **key), dict(status="pending"))
+                self.assertEqual(list(downloads.iterdir()), [])
+                self.get("/?lang=en")
+                self.login()
+                page = self.form("/review", code=request["user_code"])
+                for value in ("one original file", "not be redacted", "Attachment # 2", "bill.csv", "Receipt",
+                              "desk@example.org", "text/csv", f"{len(CSV)} B", sha(CSV).hex(), "UTC"):
+                    self.assertIn(value, page.text)
+                self.assertNotIn("Čaj", page.text)
+                challenge = options(page)["challenge"]
+                self.assertEqual(self.form("/approve", challenge=challenge,
+                                           credential=self.key.response(challenge)).status_code, 200)
+                result = await call("attachment_status", **key)
+                self.assertEqual(result["status"], "completed")
+                saved, = downloads.iterdir()
+                self.assertEqual(Path(result["path"]), saved)
+                self.assertEqual(saved.suffix, ".bin")
+                self.assertEqual(saved.read_bytes(), CSV)
+                self.assertEqual(await call("attachment_status", **key), dict(status="consumed"))
+        try:
+            asyncio.run(asyncio.wait_for(exercise(), timeout=30))
+        finally:
+            server.task_dispatcher.shutdown()
+            server.close()
+            thread.join(timeout=5)
+
     def test_stdio_http_owner_and_single_retrieval(self):
         self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000")
         token = secrets.token_urlsafe()
@@ -241,7 +327,7 @@ class Owner(unittest.TestCase):
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 tools = {t.name: t for t in (await session.list_tools()).tools}
-                self.assertEqual(len(tools), 7)
+                self.assertEqual(len(tools), 6)
                 for name in ("mail_search", "mail_sync", "mail_prepare_exception"):
                     self.assertEqual(tools[name].input_schema["properties"]["max_results"]["maximum"], 7)
                 self.assertIn("60 days", tools["mail_search"].description)

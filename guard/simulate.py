@@ -19,7 +19,7 @@ def simulate(raw: bytes, policy: Policy, labels: list[str], received: str | None
         def get(self, message_id, *, with_attachments=False):
             return msg
 
-    return Guard(Sample(), replace(policy, attachments=False)).read(msg.id)
+    return Guard(Sample(), replace(policy, attachments=False, originals=False)).read(msg.id)
 
 
 if __name__ == "__main__":

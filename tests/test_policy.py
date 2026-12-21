@@ -236,15 +236,17 @@ class Outputs(unittest.TestCase):
             for msg in (Message("id", text="PRISNE"), Message("id", labels=["Restricted"])):
                 self.assertTrue(Guard(Fake(msg), policy).read("id")["security_withheld"])
 
-    def test_attachment_budget_and_inline_control(self):
+    def test_inventory_never_exports_bytes(self):
         files = [Attachment("photo.png", "image/png", b"abc", True),
                  Attachment("letter.EML", "text/plain", b"private"),
                  Attachment("mail", "message/rfc822", b"private"),
                  Attachment("invoice.pdf", "application/pdf", b"abc"),
-                 Attachment("size.bin", "application/octet-stream", b"x" * 1048576)]
+                 Attachment("size.pdf", "application/pdf", b"x" * 1048577)]
         g = Guard(Fake(Message("id", attachments=files)), Policy(attachments=True, max_mb=1))
         result = g.attachments("id")
-        self.assertEqual(result["attachments"], [dict(name="invoice.pdf", content_type="application/pdf",
-                                                       size=3, content_base64="YWJj")])
-        self.assertEqual(len(result["skipped"]), 4)
-        self.assertEqual(len(g.attachments("id", True)["attachments"]), 2)
+        self.assertEqual([a["status"] for a in result["attachments"]],
+                         ["unsupported", "unsupported", "unsupported", "available", "limit"])
+        self.assertEqual(g.attachments("id", True), result)
+        self.assertNotIn("content_base64", str(result))
+        with patch.dict("os.environ", {"MAIL_ALLOW_ATTACHMENTS": "true"}, clear=True):
+            self.assertFalse(Guard(g.provider, Policy.from_env()).files_enabled)

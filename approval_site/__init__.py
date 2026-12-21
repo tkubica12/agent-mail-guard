@@ -163,7 +163,10 @@ def create_app():
             rp_id=rp, challenge=base64url_to_bytes(item["challenge"]), user_verification=UV,
             allow_credentials=[PublicKeyCredentialDescriptor(id=key_id)])
         scope = item["scope"]
-        last = date.fromisoformat(scope["end_date"]) - timedelta(days=1)
+        operation = scope.get("operation", "history")
+        if operation not in ("history", "attachment"):
+            raise Unavailable()
+        last = date.fromisoformat(scope["end_date"]) - timedelta(days=1) if operation == "history" else None
         return page("review", mailbox=approvals.mailbox, scope=scope, last=last, expires=timestamp(item["expires"]),
                     options=json.loads(options_to_json(options)))
 

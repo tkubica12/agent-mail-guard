@@ -39,7 +39,9 @@ RECOVERY = re.compile(
     r"obnov\w* (?:pristupu|uctu)|zalozn\w* kod)"
 )
 AUTH = re.compile(
-    r"\b(?:(?:verification|verify|security|log[ -]?in|sign[ -]?in|device|pairing|activation|authentication|"
+    r"\b(?:(?:log[ -]?in|sign[ -]?in|authentication|verification|prihlasovac\w*|overovac\w*) (?:pin|heslo|password)|"
+    r"(?:pin|heslo|password) (?:pro|k|ke|na|for|to) (?:prihlaseni|overeni|log[ -]?in|sign[ -]?in|verification)|"
+    r"(?:verification|verify|security|log[ -]?in|sign[ -]?in|device|pairing|activation|authentication|"
     r"account|2fa|mfa) code|one[ -]?time (?:code|password|passcode|pin|key)|otp\b|passcode|"
     r"enter (?:this|the|the following) code|devicelogin|microsoft\.com/link|google\.com/device|"
     r"(?:overovac|bezpecnostn|jednorazov|prihlasovac|potvrzovac|autorizac|aktivac|sms)\w* kod|"
@@ -57,7 +59,7 @@ ALERT = re.compile(
     r"(?:was|is) this you\b|did you (?:just )?(?:sign|log)|"
     r"two[ -]?(?:factor|step)|[2m]fa\b|passkey|bezpecnostn\w* (?:upozorneni|klic|vystrah|oznameni|kontrol)|"
     r"(?:nove|neobvykl\w*|podezrel\w*|neznam\w*) (?:prihlaseni|zarizeni|aktivit\w*|pristup\w*)|"
-    r"pokus\w* o prihlaseni|oznamen\w* (?:\w+ ){0,3}prihlaseni|prihlaseni od\b|"
+    r"pokus\w* o prihlaseni|oznamen\w* (?:\w+ ){0,3}prihlaseni|prihlaseni (?:od\b|do (?:aplikace|uctu))|"
     r"(?:blokov|zablokov|vytvoren|zrusen)\w* (?:\w+ ){0,2}uctu|"
     r"ucet (?:byl |je )?(?:zablokovan|uzamcen|zrusen|aktivovan)|dvou(?:fazov|faktor|krokov)\w*|sparov\w*)"
 )
@@ -101,8 +103,10 @@ class Verdict:
     rule: str | None = None
 
 
-def _code_spans(text: str, folded: str, promo: bool = False):
+def _code_spans(text: str, folded: str, promo: bool = False, pickup=None):
     for match in CREDENTIAL.finditer(folded):
+        if pickup and pickup.explained(folded, match.start(1)):
+            continue
         yield *match.span(1), True
     for match in FILE_CODE.finditer(folded):
         if not ORDINARY.search(folded[max(0, match.start() - 24):match.start()]) or not match[0].startswith(("code", "kod")):
@@ -110,6 +114,12 @@ def _code_spans(text: str, folded: str, promo: bool = False):
     for pattern in (AUTH, SOFT, CODE):
         for match in pattern.finditer(folded):
             start, end = match.span()
+            if pattern is CODE and pickup and pickup.explained(folded, end):
+                continue
+            if pattern is CODE and match[0] in ("kod", "code") and (
+                    re.match(r" (?:zasilky|objednavky|sledovani|zbozi|produktu)\b", folded[end:end+20])
+                    or re.search(r"\b(?:tracking|sledovaci|trasovaci)[ -]+$", folded[max(0, start-20):start])):
+                continue
             for token in CANDIDATE.finditer(text, max(0, start - 45)):
                 a, b = token.span()
                 if a > end + 50:
@@ -140,7 +150,7 @@ def _code_spans(text: str, folded: str, promo: bool = False):
                     break
 
 
-def _category(text: str, subject: bool, promo: bool) -> str | None:
+def _category(text: str, subject: bool, promo: bool, pickup=None) -> str | None:
     folded = fold(text)
     flat = " ".join(folded.split())
     if RESET.search(flat):
@@ -149,7 +159,7 @@ def _category(text: str, subject: bool, promo: bool) -> str | None:
         return "account_recovery"
     if AUTH.search(flat):
         return "sign_in_code"
-    if ALERT.search(flat) or (subject and SUBJECT.search(flat)):
+    if ALERT.search(flat) or (subject and SUBJECT.search(pickup.subject(flat) if pickup else flat)):
         return "security_alert"
     for match in LINK.finditer(flat):
         if not subject and re.search(r"\b(?:nikdy nebude\w*|will never) [^.!?]{0,50}$", flat[max(0, match.start()-75):match.start()]):
@@ -159,12 +169,17 @@ def _category(text: str, subject: bool, promo: bool) -> str | None:
         value = unquote(url[0])
         if AUTH_LINK.search(value) or re.search(r"/(?:log-?in|sign-?in|auth)[/?#].*(?:token|code|key|ticket)=", value):
             return "sign_in_link"
-    if any(strong for _, _, strong in _code_spans(text, folded, promo)):
+    # Only the generic code heuristic can be disambiguated by parcel context.
+    # Authentication, sender, link and administrator rules always see the original.
+    if pickup and pickup.active:
+        text = pickup.mask(text)
+        folded = fold(text)
+    if any(strong for _, _, strong in _code_spans(text, folded, promo, pickup)):
         return "sign_in_code"
     return None
 
 
-def assess(*, sender: str = "", subject: str = "", text: str = "", deny: tuple[str, ...] = ()) -> Verdict:
+def assess(*, sender: str = "", subject: str = "", text: str = "", deny: tuple[str, ...] = (), pickup=None) -> Verdict:
     try:
         sender, subject, text = map(normalize, (sender, subject, text))
         if deny and any(word in fold(field) for field in (sender, subject, text) for word in deny):
@@ -173,9 +188,11 @@ def assess(*, sender: str = "", subject: str = "", text: str = "", deny: tuple[s
         if SENDER.search(local) or domain == "appleid.apple.com" or any(HOST.fullmatch(part) for part in domain.split(".")[:-2]):
             return Verdict(True, "security_sender", "sender")
         for field, value in (("subject", subject), ("body", text)):
-            category = _category(value, field == "subject", field == "body" and bool(PROMO.search(fold(subject))))
+            category = _category(value, field == "subject", field == "body" and bool(PROMO.search(fold(subject))), pickup)
             if category:
                 return Verdict(True, category, field)
+        if pickup and pickup.ambiguous:
+            return Verdict(True, "pickup_credential", "body")
         return Verdict(False)
     except Exception:
         # Never release a message on a parsing or policy failure.
@@ -206,11 +223,11 @@ def _clean_url(match: re.Match) -> str:
     return output + ("?" + REDACTED if parts.query or parts.fragment else "") + suffix
 
 
-def redact(text: str) -> tuple[str, int]:
+def redact(text: str, *, pickup=None) -> tuple[str, int]:
     text = normalize(text)
     folded = fold(text)
     spans = list(number_spans(text, folded))
-    spans.extend((a, b) for a, b, _ in _code_spans(text, folded))
+    spans.extend((a, b) for a, b, _ in _code_spans(text, folded, pickup=pickup))
     # Merge before replacing; overlapping recognizers must never expose a suffix.
     merged: list[tuple[int, int]] = []
     for a, b in sorted(spans):
