@@ -83,6 +83,29 @@ class DetectorTests(unittest.TestCase):
                 self.assertNotIn("emails", result)
                 backend.return_value.search.assert_not_called()
 
+    def test_linux_packages_are_readable_by_a_different_worker_user(self):
+        def install(command, check):
+            target = Path(command[command.index("--target") + 1])
+            target.mkdir(parents=True)
+            (target / "dependency.py").write_bytes(b"dependency")
+
+        with tempfile.TemporaryDirectory() as temp, patch("deploy.package.subprocess.run", install), \
+                patch.object(horizon, "verified", return_value=b"fixture"):
+            root = Path(temp)
+            for options in ({}, {"owner": True}, {"horizon": root}):
+                with self.subTest(options=options):
+                    build(root / "app.zip", "unused", **options)
+                    with zipfile.ZipFile(root / "app.zip") as archive:
+                        self.assertEqual(archive.read(".python_packages/lib/site-packages/dependency.py"), b"dependency")
+                        self.assertIn("guard/__init__.py", archive.namelist())
+                        if "horizon" in options:
+                            for name in horizon.ASSETS:
+                                self.assertEqual(archive.read(f"{horizon.MODEL_DIR}/{name}"), b"fixture")
+                        for entry in archive.infolist():
+                            self.assertEqual(entry.create_system, 3, entry.filename)
+                            self.assertEqual(entry.external_attr >> 16, 0o100644, entry.filename)
+                            self.assertEqual(entry.compress_type, zipfile.ZIP_DEFLATED, entry.filename)
+
     def test_private_package_default_survives_missing_assets(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -22,6 +22,14 @@ OWNER_FILES = (
 )
 
 
+def write_file(archive: zipfile.ZipFile, name: str, data: bytes):
+    # The Linux worker may not own files extracted by the deployment service.
+    entry = zipfile.ZipInfo(name)
+    entry.create_system = 3  # Unix, including when built on Windows
+    entry.external_attr = 0o100644 << 16
+    archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def build(output: Path, index: str, owner: bool = False, horizon: Path | None = None):
     files = OWNER_FILES if owner else FILES
     requirements = ["-r", str(ROOT / ("requirements-approval.txt" if owner else "requirements.txt"))]
@@ -49,15 +57,15 @@ def build(output: Path, index: str, owner: bool = False, horizon: Path | None = 
             for name in files:
                 if horizon is not None and name == "guard/__init__.py":
                     # A missing or damaged model must not change the package default.
-                    archive.writestr(name, '"""Private Horizon build."""\n\nDEFAULT_DETECTOR = "embedded"\n')
+                    write_file(archive, name, b'"""Private Horizon build."""\n\nDEFAULT_DETECTOR = "embedded"\n')
                     continue
                 target = Path(name).name if name in ("approval_site/function_app.py", "approval_site/host.json") else name
-                archive.write(ROOT / name, target)
+                write_file(archive, target, (ROOT / name).read_bytes())
             for name, data in assets.items():
-                archive.writestr(name, data)
+                write_file(archive, name, data)
             for path in sorted(packages.rglob("*")):
                 if path.is_file() and "__pycache__" not in path.parts:
-                    archive.write(path, path.relative_to(work).as_posix())
+                    write_file(archive, path.relative_to(work).as_posix(), path.read_bytes())
 
 
 if __name__ == "__main__":
