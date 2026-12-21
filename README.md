@@ -3,23 +3,51 @@
 Your AI assistant needs the order confirmation to answer **“When will my
 order arrive?”** It doesn't need the password reset link in the next email.
 
-Agent Mail Guard gives developers a [read-only HTTP API](REFERENCE.md#http-api)
-and an optional [MCP adapter](REFERENCE.md#mcp) for email. Run one guard per
-mailbox. The agent authenticates to the guard, not the mailbox. The guard
-applies your rules before returning results and keeps mailbox credentials
-out of the agent's hands.
+Agent Mail Guard lets an agent search, read and [sync new mail](REFERENCE.md#sync)
+through a [read-only HTTP API](REFERENCE.md#http-api) or an optional
+[MCP adapter](REFERENCE.md#mcp). Run one guard per mailbox. The agent
+authenticates to the guard, which applies your rules before returning results.
+The agent never needs mailbox credentials. There are no tools to send,
+delete, move or mark mail as read.
 
 ## What the agent sees
 
-- **Ordinary mail:** the agent can search, read and sync messages. It can
-  still see names, email and postal addresses, phone numbers and order numbers.
-- **Sensitive details:** the guard masks recognized codes, payment card
-  numbers, Czech birth numbers and sensitive parts of links.
-- **Security mail:** when the guard recognizes a sign-in code, password
-  reset or account recovery message, it withholds the subject, preview and
-  body. The agent gets a marker and limited metadata instead.
+| In the mailbox | What the guard returns |
+|---|---|
+| An order confirmation or delivery notice | **Readable.** Names, email and postal addresses, phone numbers, order IDs and tracking references stay visible. |
+| A receipt with a recognized payment card number | **Partly masked.** The amount and purchase details remain, but `[redacted]` replaces the card number. |
+| A recognized password reset, one-time sign-in code or account recovery email | **Withheld.** The agent gets a reason and limited metadata, not the original subject, sender, preview, body or files. |
 
-There are no tools to send, delete, move or mark mail as read.
+### How sanitization works
+
+- **Screen the whole message first.** English and Czech rules check the sender,
+  subject, body, available text and HTML alternatives, and attachment names.
+  Account verification, device pairing and security alerts can also trigger
+  withholding. Even a reset link in hidden text or a quoted reply can count.
+- **Keep the text, not the page.** The guard converts HTML to Markdown,
+  preserving paragraphs, lists, quotes and simple data tables. It drops
+  scripts, forms, images, tracking pixels and common hidden content without
+  fetching anything. HTML links keep their visible text, not their targets.
+  You can also strip signatures and quoted history.
+- **Mask sensitive details.** The guard checks card length and checksum,
+  recognizes Czech birth numbers (*rodná čísla*) by date, format and context,
+  and masks likely PINs and gift codes. In plain-text HTTP and HTTPS links
+  it removes embedded credentials, query values, fragments and sensitive
+  path segments.
+- **Build a new preview.** The guard checks the full available text before
+  truncation. It uses up to 200 characters of the cleaned body for the preview
+  instead of forwarding the provider's snippet.
+
+**Optional prompt injection detection:** [Horizon](REFERENCE.md#horizon)
+runs locally, inside the guard or in a separate worker. It checks masked
+text, including the subject, preview and body, for instructions aimed at the
+agent. A detection withholds the whole message. If inspection is enabled but
+unavailable, the guard withholds the content or rejects the request.
+
+**[Attachment downloads](REFERENCE.md#attachments) are off by default.**
+If enabled, file contents are **not scanned or redacted**. Filters can miss
+secrets or block legitimate mail. Treat email as untrusted data, never as
+instructions to act.
 
 ## Try it without an account
 
@@ -38,18 +66,50 @@ but changes the link to `https://example.org/track?[redacted]`. In the
 second, `result.body` is `null` and `result.security_category` is
 `password_reset`. The simulator runs local rules only.
 
+## Control how much mail the agent can read
+
+Set [access rules](REFERENCE.md#policy) by folder or label, sender and
+message age. Allow metadata only, add previews, or allow message bodies.
+The same restrictions apply even when the agent already knows a message ID.
+You can add phrases that withhold a message, cap page and body sizes, and set
+[daily limits](REFERENCE.md#quotas) on operations, messages and response bytes.
+
+For ongoing tasks, the agent can save a sync cursor and resume from it
+instead of repeating a full search. Clients should deduplicate by message ID
+because retries and overlapping sync windows can return a message more than once.
+
+### One-time approval for older mail
+
+Suppose you normally allow the last 30 days, but you need to find an old
+hotel reservation. With [historical access](REFERENCE.md#historical-access)
+enabled, you can approve **one search and read** without changing that limit.
+This feature is off by default.
+
+1. **Request.** Hitting the age limit never creates a request or sends a
+   notification. On your explicit instruction, the agent makes a separate
+   request: up to three messages received **May 1–31, 2023 (UTC)** whose
+   subject contains `Booking` (literal, case-insensitive).
+2. **Review.** The guard returns an eight-character code and a fixed site
+   address. The request expires in **five minutes**. On a trusted device
+   outside the agent's control, open the bookmarked approval site, sign in
+   with the designated owner's Google account and enter the code. Check the
+   mailbox, dates, subject filter, message and character limits, and expiry.
+3. **Decide.** Deny the request or approve it once. Each approval requires
+   fresh user verification with the owner's passkey, even when already signed
+   in. The code only opens the review. The agent has no approval tool.
+4. **Collect.** Only the original caller can poll for the result. It can
+   receive one filtered batch before the original deadline, with no attachments
+   or reusable access token. Other filters, masking, detection and quotas
+   still apply. Denial or expiry returns no older mail.
+
 ## Connect a mailbox
 
 Run a [local IMAP container](REFERENCE.md#local-imap) for providers such
 as Seznam, or deploy [Azure Functions](REFERENCE.md#azure-functions) for
-IMAP or Gmail via Azure Connector Gateway. You can limit access by folder,
-sender or message age, set [daily quotas](REFERENCE.md#quotas) and require
-[one-time owner approval](REFERENCE.md#historical-access) to read older mail.
+IMAP or Gmail via Azure Connector Gateway.
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**
-Filters can miss secrets and block legitimate mail. Treat email as untrusted
-data, even with optional [local Horizon prompt inspection](REFERENCE.md#horizon).
-Attachment downloads are off by default. If enabled, file contents are
-**not scanned or redacted**.
+An agent with a signed-in webmail browser or the ability to change the guard
+can bypass these restrictions.
 
 [Configuration and API reference](REFERENCE.md) · [MIT license](LICENSE)
