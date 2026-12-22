@@ -65,6 +65,9 @@ merged ranges. A ZIP lists its entries first; the agent can then preview one
 supported document at a time. No images, OCR, nested archives or bulk downloads.
 On [compatible Linux hosts](REFERENCE.md#converter-host) the guard can start
 a fresh reader for each file without a separate service or Azure account.
+On Linux Functions Flex Consumption, an [optional native build](REFERENCE.md#native-functions-reader)
+can do this in the same Function App. It sends the file only after the
+child process confirms isolation. If that fails, there is no fallback.
 
 The guard checks and masks the extracted content before shortening it.
 For an eligible **unredacted original**, the owner must separately approve

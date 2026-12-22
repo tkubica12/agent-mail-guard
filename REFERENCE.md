@@ -27,6 +27,7 @@ Lists use semicolons. Omit unused allowlists; empty entries are invalid.
 | `MAIL_MAX_RESULTS`, `MAIL_MAX_CHARS`, `MAIL_MAX_MB` | Positive integer caps for page size, body characters and decoded attachment MiB. Defaults and maxima: 100, 200000, 25. |
 | `MAIL_ATTACHMENT_PREVIEWS` | Allow individual sanitized previews and [batches of up to five](#selective-previews) from one message. Off by default. |
 | `MAIL_ATTACHMENT_ORIGINALS` | Permit requests for a single unredacted original with separate owner approval. Off by default. Both features require `read` and an [isolated converter](#converter-host). |
+| `MAIL_CONVERTER_NATIVE` | `true` selects the [native Functions reader](#native-functions-reader) in a specially built ZIP. Unset or `false` by default. Does not enable either file feature. |
 | `MAIL_STRIP_QUOTES`, `MAIL_STRIP_SIGNATURE` | Remove recognized reply history or signatures. Both off by default. |
 | `MAIL_ORIGINAL_LINKS` | Off by default. Adds `original_url` for eligible Gmail IDs using a fixed mail.google.com origin. No IMAP equivalent. |
 
@@ -94,6 +95,12 @@ It can remove useful details. Screening precedes cleanup. Both full and final
 text are masked; `redactions` includes replacements in removed history.
 
 ### Attachments
+
+**Upgrading from v0.3.0:** no client, owner-site, permission or setting
+changes are required to keep the existing converter. To switch, let pending
+file approvals finish or expire first. Consent binds the converter mode and,
+for the native reader, the exact launcher, reader, filter and dependency
+fingerprint. A change requires a new approval. Keep one build across replicas.
 
 **Upgrading from v0.2.0:** no new setting, permission or owner-site change
 is required for the batch API. Deploy the guard first, then restart the
@@ -253,15 +260,75 @@ approval cannot retrieve a file or relax its age limit.
 
 ### Converter host
 
-Choose **one** mode. Both start [a disposable reader](converter/isolate.sh)
-per conversion, never a document parser in the guard process. Use Linux
-x86-64 Debian/Ubuntu with working
-unprivileged user namespaces, `unshare`, `mount`, `prlimit`, `setpriv`,
-`capsh`, `/dev/shm`, and a clean CPython 3.12 runtime. Use an unprivileged
-service user. Keep the interpreter, system libraries, reader code and reader
+Choose **one** mode. Each conversion starts a new process, never a document
+parser in the guard process. Use an unprivileged Linux x86-64 service user,
+working user namespaces, `/usr/bin/unshare`, `/dev/shm` and a clean CPython
+3.12 runtime. Keep the interpreter, system libraries, reader code and reader
 dependency tree immutable and free of secrets, mail, other data and writable
 mounts. Never grant extra privileges or disable host protections to make the
 reader run. There is **no fallback** to another mode or an ordinary subprocess.
+
+#### Native Functions reader
+
+This option runs in the same Linux Flex Consumption app, without a second
+service, queue, gateway credential or new role. It shares the host kernel
+and memory budget. Use a separate broker if you need machine isolation.
+The default Functions ZIP, owner site and Docker images omit this reader.
+
+Build the filter on Linux x86-64 with `libseccomp.so.2` (tested with
+libseccomp 2.5.3). In a clean Python 3.12 environment at the repository root:
+
+```sh
+python -m pip install --index-url "$PACKAGE_INDEX" --only-binary=:all: --require-hashes -r deploy/requirements-filter.txt
+python -m deploy.compile_policy
+python deploy/package.py --index "$PACKAGE_INDEX" --native-reader dist/allow.bpf
+```
+
+The compiler and packager both check the exact allowlist SHA-256. A different
+compiler output is rejected; do not update the pin just to make a build pass.
+Only the first two steps need Linux; the last uses `uv` and the verified
+filter. It installs [hash-locked reader wheels](converter/reader.lock) under
+`converter/packages/`, **not** in the guard's site-packages. Deploy
+`dist/guard-native.zip` without remote build. To include [Horizon](#horizon),
+add `--horizon "$MODEL_DIR"` to the last command and deploy the private
+`dist/guard-horizon-native.zip` instead. Do not publish models or build ZIPs.
+
+Set `MAIL_CONVERTER_NATIVE=true` and leave `MAIL_CONVERTER_PACKAGES`,
+`MAIL_CONVERTER_URL`, `MAIL_CONVERTER_RESOURCE` and `MAIL_CONVERTER_TOKEN_FILE`
+**unset**. Enable `MAIL_ATTACHMENT_PREVIEWS=true` separately for previews.
+Originals still require [individual consent](#one-original). With either
+feature enabled, a missing build pin, mixed settings or an invalid native
+switch rejects the policy rather than choosing another converter.
+
+Before each launch the [guard](guard/native_reader.py) checks the packaged
+reader tree and launcher against the build fingerprint. Do not add files,
+bytecode or links under `converter/`. Protect the entire deployment package:
+this detects mismatches, not administrators who can replace code and pins.
+The [child](converter/once.py) verifies all five namespace changes through
+`/proc`, clears its environment, sets resource limits and loads trusted code
+before receiving any document bytes. It closes all but two pipes, enters
+an empty read-only, non-executable tmpfs chroot, drops capabilities, disables
+privilege gains and dumps, and applies the [seccomp allowlist](deploy/compile_policy.py)
+to all threads. It verifies denials for sockets, files and other channels.
+Only then does the guard send one selected input over stdin. Output still
+goes through the same structure checks, masking and configured detector.
+
+The runtime must allow all those steps, including private mounts and
+`seccomp` filter synchronization. Validate on your actual worker image with
+synthetic documents before use and after platform changes. A missing or
+damaged dependency, failed isolation, incomplete handoff, timeout or invalid
+output cannot release a preview or original. A conversion failure yields
+`unavailable` for the affected batch item or an error on a single request.
+Documents needing additional codecs, font maps or other files after startup
+may be unreadable. An encrypted PDF can return `invalid` rather than
+`encrypted`; neither result includes content. Budget for two readers per
+guard process plus the host, message buffers and optional classifier.
+
+#### Direct local reader and separate broker
+
+These modes use [a disposable reader](converter/isolate.sh) on Debian/Ubuntu
+with `mount`, `prlimit`, `setpriv` and `capsh` in addition to the common
+prerequisites. Leave `MAIL_CONVERTER_NATIVE` unset.
 
 **Direct local reader.** On a compatible host, set `MAIL_CONVERTER_PACKAGES`
 to a dedicated absolute directory containing only reader dependencies.
@@ -285,10 +352,9 @@ Native Linux was exercised with unprivileged CPython 3.12 on x86-64.
 `docker build --target local-reader -t agent-mail-guard-reader .` builds
 the optional image variant. It still requires the **container runtime**
 to permit all the isolation steps under the normal restrictions. Many
-default profiles do not. This variant is not a claim of Docker or Functions
-compatibility. The default image and Functions ZIP omit the reader. Use
-the external gateway for Azure Functions; direct execution on Flex
-Consumption is not supported by the package.
+default profiles do not. This is not a claim of Docker compatibility.
+`MAIL_CONVERTER_PACKAGES` is prohibited on Functions, including in the
+native build. Use the native option above or an external gateway there.
 
 **Separate broker.** Run [the broker](converter/serve.py) on a dedicated
 host without mail credentials, cloud identity or agent access. Keep its
@@ -317,10 +383,13 @@ concurrency, and deny all unnecessary egress. On the guard set
 - `MAIL_CONVERTER_TOKEN_FILE`: the separate shared credential. Plain HTTP
   is accepted only for loopback. Never give this credential to the agent.
 
-**Isolation and limits (both modes).** Each reader runs in private user,
+#### Isolation and limits
+
+Each reader runs in private user,
 network, mount, IPC and PID namespaces. It drops capabilities
-and uses a read-only chroot with libraries, interpreter, parser, dependencies
-and an entropy source. Input is stdin, not a path. Limits: 384 MiB virtual
+and uses a read-only chroot. The local and broker roots contain libraries,
+interpreter, parser, dependencies and an entropy source; the native root
+is empty. Input is stdin, not a path. Limits: 384 MiB virtual
 memory, 8 CPU seconds, 12 seconds wall time, 1 MiB output, 200,000 extracted
 characters, 16 sheets, 10,000 cells and 8,192 characters per cell. ZIP accepts
 up to 32 entries; Office packages up to 256 internal entries. Stored/deflated
@@ -384,9 +453,10 @@ create the mailbox, app registration, gateway, consent, vault or source grants.
 
 1. Deploy with `name`, `apiClientId`, `callerClientId`, `callerObjectId`,
    `backend` and `endpoint`. For IMAP set `imapHost` (default `imap.seznam.cz`).
-   `attachmentPreviews` and `attachmentOriginals` default to false. Both
-   require `converterUrl` and `converterResource` for a separately provisioned
-   [converter gateway](#converter-host). Originals also require `approvalOrigin`.
+   `attachmentPreviews` and `attachmentOriginals` default to false. For either,
+   set `nativeReader=true` with a [native package](#native-functions-reader)
+   **or** leave it false and supply `converterUrl` and `converterResource`
+   for a separate [gateway](#converter-host). Originals also require `approvalOrigin`.
    Set `historicalAccess=false` for file approvals without historical access.
    For either approval feature, pin the owner's passkey with `approvalCredentialId`
    and `approvalPublicKey` and supply the guard's separate signing key through
@@ -411,7 +481,8 @@ create the mailbox, app registration, gateway, consent, vault or source grants.
    packager omits installer locks and command launchers that may contain
    local build paths. With an authenticated Azure CLI, deploy the prebuilt
    ZIP without remote build.
-   For [embedded Horizon](#horizon), use its build command and ZIP instead.
+   For [embedded Horizon](#horizon) or the [native reader](#native-functions-reader),
+   use the corresponding build options and ZIP instead.
 
 ```sh
 az bicep build --file deploy/main.bicep --stdout > /dev/null
@@ -571,7 +642,7 @@ and SHA-256 before parsing, downloads nothing and runs no model repository code.
 
 | `MAIL_DETECTOR` on the guard | Behavior |
 |---|---|
-| Unset | `embedded` in `guard-horizon.zip`; `off` in source and `guard.zip` |
+| Unset | `embedded` in both `--horizon` builds; `off` in source and builds without `--horizon` |
 | `embedded` | In-process, using the private Functions build |
 | `local` | Separate authenticated worker on loopback |
 | `off` | Explicitly skip the model, never the mandatory rules |
@@ -857,6 +928,12 @@ For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
 to the dedicated absolute [reader dependency directory](#converter-host)
 and run the suite as an unprivileged user. It exercises all five formats
 and a separate ZIP member selection. Otherwise that case is skipped.
+On Linux the suite also checks the native reader's pipe handshake, deadline
+and output limits. Set `MAIL_TEST_NATIVE_ZIP` to a **trusted** locally built
+`--native-reader` ZIP to compare all five formats and selected members with
+the reference parser and verify rejection of altered files. The test runs
+code from that ZIP in a temporary directory; never use a mail attachment.
+
 The [offline simulator](guard/simulate.py) reads one RFC 5322 message from
 stdin (up to 40 MiB). Repeat `--label` for folders and use `--received` with
 a timezone-aware ISO 8601 timestamp for age checks. It prints matching content;

@@ -2,6 +2,7 @@
 !guard/
 guard/*
 !guard/*.py
+guard/native_reader.py
 !local_server.py
 !requirements-local.txt
 !converter/

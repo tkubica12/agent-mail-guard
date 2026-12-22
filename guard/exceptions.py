@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from .approval import Approvals, Unavailable, digest, guard_keys
 from .detector import detector_mode
-from .documents import MAX_FILE
+from .documents import MAX_FILE, native_version
 from .imap import ImapBackend
 from .model import UserError
 from .quota import FIELDS
@@ -155,7 +155,9 @@ def _original(service, message_id, attachment_id):
         raise Unavailable()
     msg, summary, index, info, item = selected
     converter = os.getenv("MAIL_CONVERTER_URL")
-    if "MAIL_CONVERTER_PACKAGES" in os.environ:
+    if version := native_version():
+        converter = ["native", version]
+    elif "MAIL_CONVERTER_PACKAGES" in os.environ:
         converter = ["isolated", os.environ["MAIL_CONVERTER_PACKAGES"]]
     binding = digest([asdict(service.policy), describe(service.policy), os.environ["MAIL_BACKEND"],
                       os.environ["MAIL_MAILBOX_ID"], detector_mode(), converter,

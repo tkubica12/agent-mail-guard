@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request
 
+from . import NATIVE_READER_SHA256
 from .approval import digest
 from .azure import managed_identity_token, open_request
 from .model import NotFound, UserError
@@ -89,7 +90,22 @@ def inventory(msg, policy, pickup):
     return files
 
 
+def native_version():
+    enabled = os.getenv("MAIL_CONVERTER_NATIVE", "false")
+    if enabled == "false":
+        return None
+    if (enabled != "true" or not NATIVE_READER_SHA256
+            or any(key in os.environ for key in ("MAIL_CONVERTER_PACKAGES", "MAIL_CONVERTER_URL",
+                                                "MAIL_CONVERTER_RESOURCE", "MAIL_CONVERTER_TOKEN_FILE"))):
+        raise ValueError("Native conversion requires a dedicated reader build and no other converter")
+    return NATIVE_READER_SHA256
+
+
 def convert(raw, kind, member):
+    version = native_version()
+    if version:
+        from .native_reader import isolated
+        return isolated(raw, kind, member, version)
     if "MAIL_CONVERTER_PACKAGES" in os.environ:
         if any(key in os.environ for key in ("MAIL_CONVERTER_URL", "MAIL_CONVERTER_RESOURCE",
                                               "MAIL_CONVERTER_TOKEN_FILE", "FUNCTIONS_WORKER_RUNTIME", "WEBSITE_HOSTNAME")):

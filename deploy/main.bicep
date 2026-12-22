@@ -16,6 +16,8 @@ param endpoint string
 param imapHost string = 'imap.seznam.cz'
 param attachmentPreviews bool = false
 param attachmentOriginals bool = false
+@description('Requires a --native-reader package. Leave both gateway parameters empty. Does not enable file access.')
+param nativeReader bool = false
 @description('Full HTTPS /convert URL of the separately isolated, identity-protected converter.')
 param converterUrl string = ''
 @description('Entra resource URI accepted by the converter gateway.')
@@ -121,9 +123,12 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'MAIL_QUOTA_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-quotas' }
       ], providerSettings,
         empty(detector) ? [] : [{ name: 'MAIL_DETECTOR', value: detector }],
-        empty(converterUrl) || empty(converterResource) ? [] : [
+        nativeReader ? [{ name: 'MAIL_CONVERTER_NATIVE', value: 'true' }] : [],
+        empty(converterUrl) && empty(converterResource) ? [] : [
           { name: 'MAIL_CONVERTER_URL', value: converterUrl }
           { name: 'MAIL_CONVERTER_RESOURCE', value: converterResource }
+        ],
+        !nativeReader && (empty(converterUrl) || empty(converterResource)) ? [] : [
           { name: 'MAIL_ATTACHMENT_PREVIEWS', value: string(attachmentPreviews) }
           { name: 'MAIL_ATTACHMENT_ORIGINALS', value: string(attachmentOriginals && !empty(approvalOrigin)) }
         ],
