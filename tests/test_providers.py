@@ -2,9 +2,11 @@ import base64
 import imaplib
 import io
 import json
+import re
 import unittest
 from contextlib import nullcontext
 from email.message import EmailMessage
+from email.policy import SMTP
 from unittest.mock import patch
 
 from guard import azure
@@ -61,6 +63,51 @@ class Mailbox:
                 assert args[1] == BODY
                 result.extend([(b"1 (BODY[] {123}", self.raw), f" UID {uid})".encode()])
         return "OK", result
+
+
+class SectionMailbox(Mailbox):
+    capabilities = ("IMAP4REV1", "OBJECTID", "BINARY")
+
+    def __init__(self, alternative="Regular order", last_name="third.csv"):
+        self.identity = "object-A"
+        self.transfers = []
+        self.files = [b"Item,Qty\nTea,1", b"Item,Qty\nPaper,2", b"Item,Qty\nWater,3"]
+        mail = EmailMessage(policy=SMTP)
+        mail["Subject"] = "Receipt"
+        mail.set_content("Regular order")
+        mail.add_alternative("<p>" + alternative + "</p>", subtype="html")
+        for name, data in zip(("bill.csv", "bill.csv", last_name), self.files):
+            mail.add_attachment(data, maintype="text", subtype="csv", filename=name)
+        super().__init__(mail.as_bytes())
+        self.parts = [part.as_bytes().split(b"\r\n\r\n", 1) for part in mail.iter_parts()]
+        body = '(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 15 1)("TEXT" "HTML" NIL NIL NIL "7BIT" 22 1) "ALTERNATIVE")'
+        attachments = "".join(f'("TEXT" "CSV" NIL NIL NIL "BASE64" {len(data)} 1 NIL '
+                              '("ATTACHMENT" ("FILENAME" "bill (order).csv")) NIL)' for _, data in self.parts[1:])
+        self.structure = f'({body}{attachments} "MIXED" NIL NIL NIL)'
+
+    def uid(self, name, *args):
+        if name != "FETCH" or args[1] in (INFO, BODY):
+            return super().uid(name, *args)
+        self.calls.append((name, *args))
+        uid, fields = args
+        tag = f"1 (UID {uid} EMAILID ({self.identity})"
+        if fields == "(UID EMAILID BODYSTRUCTURE)":
+            return "OK", [f"{tag} BODYSTRUCTURE {self.structure})".encode()]
+        match = re.fullmatch(r"\(UID EMAILID BODY\.PEEK\[(HEADER|[1-9](?:\.MIME)?)\](?: BINARY\.SIZE\[[2-9]\])?\)", fields)
+        assert match
+        section = match[1]
+        if section == "HEADER":
+            raw = self.raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+        else:
+            index = int(section[0])
+            header, raw = self.parts[index-1]
+            if section.endswith(".MIME"):
+                raw = header + b"\r\n\r\n"
+                if index > 1:
+                    tag += f" BINARY.SIZE[{index}] {len(self.files[index-2])}"
+            elif index > 1:
+                self.transfers.append(index)
+        return "OK", [(f"{tag} BODY[{section}] {{{len(raw)}}}".encode(), raw), b")"]
 
 
 class ParcelDelivery(unittest.TestCase):
@@ -152,11 +199,92 @@ class ParcelDelivery(unittest.TestCase):
 
 
 class IMAP(unittest.TestCase):
+    def test_deferred_parts_screened_once_and_fetched_only_after_selection(self):
+        mailbox, provider = SectionMailbox(), ImapBackend()
+        service = Guard(provider, Policy(attachments=True))
+        with patch.object(provider, "_connect", return_value=nullcontext(mailbox)), \
+                patch("guard.documents.convert", return_value={"status": "invalid"}) as convert:
+            row, = service.search(max_results=1)["emails"]
+            key = row["id"]
+            self.assertTrue(row["has_attachments"])
+            self.assertNotIn("attachments", row)
+            message = service.read(key)
+            self.assertEqual(message["body"], "Regular order")
+            files = message["attachments"]
+            ids = [f["attachment_id"] for f in files]
+            self.assertEqual(len(set(ids)), 3)
+            self.assertEqual([f["size"] for f in files], list(map(len, mailbox.files)))
+            self.assertEqual(service.attachments(key)["attachments"], files)
+            limited = service.attachment_previews(key, [ids[0], "0"*64], max_chars=1)
+            self.assertEqual([r["status"] for r in limited["results"]], ["limit", "not_found"])
+            self.assertFalse(mailbox.transfers)
+            convert.assert_not_called()
+            result = service.attachment_previews(key, [ids[2], ids[0]])
+            self.assertEqual([r["attachment_id"] for r in result["results"]], [ids[2], ids[0]])
+            self.assertEqual(mailbox.transfers, [2, 4])
+            self.assertCountEqual([c.args[0] for c in convert.call_args_list], [mailbox.files[0], mailbox.files[2]])
+            service.attachment_preview(key, ids[1])
+            self.assertEqual(mailbox.transfers, [2, 4, 3])
+            self.assertNotIn(BODY, [call[-1] for call in mailbox.calls])
+            mailbox.identity = "object-B"
+            self.assertEqual(service.attachment_previews(key, [ids[0]])["results"][0]["status"], "not_found")
+            self.assertEqual(mailbox.transfers, [2, 4, 3])
+            self.assertEqual(convert.call_count, 3)
+
+    def test_no_part_transfer_on_hidden_or_filename_signal(self):
+        for mailbox in (SectionMailbox("Reset your password"), SectionMailbox(last_name="verification code.csv")):
+            provider = ImapBackend()
+            service = Guard(provider, Policy(attachments=True))
+            key = _encode_id("INBOX", 3, 7)
+            with patch.object(provider, "_connect", return_value=nullcontext(mailbox)), \
+                    patch("guard.documents.convert") as convert:
+                self.assertTrue(service.read(key)["security_withheld"])
+                result = service.attachment_previews(key, ["0"*64, "1"*64])
+                self.assertEqual([r["status"] for r in result["results"]], ["withheld"]*2)
+                self.assertFalse(mailbox.transfers)
+                self.assertNotIn(BODY, [call[-1] for call in mailbox.calls])
+                convert.assert_not_called()
+
+    def test_unverifiable_layout_or_originals_require_one_full_mime_per_request(self):
+        for case in ("originals", "no_identity", "literal", "size"):
+            mailbox, provider = SectionMailbox(), ImapBackend()
+            if case == "no_identity":
+                mailbox.capabilities = ("BINARY",)
+            elif case == "literal":
+                mailbox.structure = '({35}'
+            elif case == "size":
+                mailbox.structure = mailbox.structure.replace('"BASE64" 22', '"BASE64" 23')
+            service = Guard(provider, Policy(attachments=True, originals=case == "originals"))
+            key = _encode_id("INBOX", 3, 7)
+            with self.subTest(case=case), patch.object(provider, "_connect", return_value=nullcontext(mailbox)), \
+                    patch("guard.documents.convert", return_value={"status": "invalid"}) as convert:
+                ids = [f["attachment_id"] for f in service.read(key)["attachments"]]
+                self.assertEqual(sum(c[-1] == BODY for c in mailbox.calls), 1)
+                mailbox.calls.clear()
+                service.attachment_previews(key, ids[:2])
+                self.assertEqual(sum(c[-1] == BODY for c in mailbox.calls), 1)
+                self.assertCountEqual([c.args[0] for c in convert.call_args_list], mailbox.files[:2])
+                self.assertFalse(mailbox.transfers)
+
+    def test_incomplete_selected_payload_never_reaches_converter(self):
+        mailbox, provider = SectionMailbox(), ImapBackend()
+        service = Guard(provider, Policy(attachments=True))
+        key = _encode_id("INBOX", 3, 7)
+        with patch.object(provider, "_connect", return_value=nullcontext(mailbox)), \
+                patch("guard.documents.convert") as convert:
+            file = service.read(key)["attachments"][0]
+            raw = mailbox.parts[1][1]
+            mailbox.parts[1][1] = b"!" * len(raw)
+            with self.assertRaises(ValueError):
+                service.attachment_previews(key, [file["attachment_id"]])
+            convert.assert_not_called()
+
     def test_command_allowlist(self):
         client = object.__new__(ReadOnlyIMAP)
         forbidden = [("SELECT", "INBOX"), ("AUTHENTICATE", "EXTERNAL"), ("FETCH", "1", "(BODY[])"),
                      ("UID", "FETCH", "1", "(RFC822)"), ("UID", "FETCH", "1", "(BODY[TEXT])"),
-                     ("UID", "SEARCH", "foo\r\nbar"), ("EXAMINE", "x\nx"), ("UID", "FETCH", "1:*", BODY)]
+                     ("UID", "SEARCH", "foo\r\nbar"), ("EXAMINE", "x\nx"), ("UID", "FETCH", "1:*", BODY),
+                     ("UID", "FETCH", "1", "(UID EMAILID BODY[2])"), ("UID", "FETCH", "1", "(UID EMAILID BODY.PEEK[50])")]
         for verb in ("COPY", "STORE", "MOVE", "DELETE", "APPEND", "EXPUNGE", "CLOSE", "CREATE", "RENAME"):
             forbidden.extend([(verb, "1"), ("UID", verb, "1")])
         for args in forbidden:
@@ -242,12 +370,15 @@ class IMAP(unittest.TestCase):
         env = {"IMAP_HOST": "imap.seznam.cz", "KEY_VAULT_URI": "https://example.vault.azure.net/"}
         with patch.dict("os.environ", env, clear=True), patch("guard.imap.ReadOnlyIMAP") as client, \
                 patch("guard.imap.key_vault_secret", side_effect=["user@example.org", "dummy"]) as lookup:
-            with ImapBackend()._connect():
-                pass
+            connection = client.return_value.__enter__.return_value
+            connection.capabilities = ("IMAP4REV1",)
+            connection.capability.return_value = "OK", [b"IMAP4rev1 OBJECTID binary"]
+            with ImapBackend()._connect() as authenticated:
+                self.assertEqual(authenticated.capabilities, ("IMAP4REV1", "OBJECTID", "BINARY"))
             self.assertEqual(client.call_args.args, ("imap.seznam.cz", 993))
             self.assertTrue(client.call_args.kwargs["ssl_context"].check_hostname)
             self.assertEqual(lookup.call_count, 2)
-            client.return_value.__enter__.return_value.login.assert_called_once_with('"user@example.org"', "dummy")
+            connection.login.assert_called_once_with('"user@example.org"', "dummy")
 
 
 class Response(io.BytesIO):

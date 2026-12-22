@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 MAIL_BIND=0.0.0.0 MAIL_BACKEND=imap
 WORKDIR /app
 COPY requirements-local.txt .
@@ -8,3 +8,13 @@ COPY local_server.py .
 USER 10001:10001
 EXPOSE 8080
 CMD ["python", "local_server.py"]
+
+FROM base AS local-reader
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends util-linux mount libcap2-bin
+COPY converter/ converter/
+ENV MAIL_CONVERTER_PACKAGES=/opt/reader-packages
+RUN python -m pip install --no-cache-dir --only-binary=:all: --target "$MAIL_CONVERTER_PACKAGES" -r converter/requirements.txt
+USER 10001:10001
+
+FROM base AS guard

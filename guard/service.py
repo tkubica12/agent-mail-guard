@@ -5,7 +5,8 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 
@@ -238,10 +239,16 @@ class Guard:
         return dict(emails=emails, count=len(emails), withheld=sum(bool(e.get("security_withheld")) for e in emails),
                     next_cursor=checkpoint, has_more=page.has_more)
 
+    def _message(self, key):
+        # Original-file workflows always retain byte-bound inventory IDs.
+        if self.files_enabled and not self.policy.originals and hasattr(self.provider, "preview_message"):
+            return self.provider.preview_message(key)
+        return nullcontext(self.provider.get(key, with_attachments=self.files_enabled))
+
     def read(self, message_id: str, max_chars: int = 20_000) -> dict:
         limit = _limit(max_chars, 500, self.policy.max_chars)
-        msg = self.provider.get(_id(message_id), with_attachments=self.files_enabled)
-        return self.read_result(msg, limit)
+        with self._message(_id(message_id)) as msg:
+            return self.read_result(msg, limit)
 
     def read_result(self, msg: Message, limit: int) -> dict:
         summary, body, count = self._release(msg, reading=True)
@@ -257,37 +264,71 @@ class Guard:
             raise UserError()
         if not self.files_enabled:
             return dict(subject=None, attachments=[], skipped=[], note="Attachment export disabled by policy.")
-        msg = self.provider.get(key, with_attachments=True)
-        summary, body, _ = self._release(msg, reading=True)
+        with self._message(key) as msg:
+            summary, body, _ = self._release(msg, reading=True)
         if body is None:
             return dict(subject=REDACTED, security_withheld=True, attachments=[], skipped=[], note=WITHHELD_NOTE)
         return dict(subject=summary["subject"], attachments=summary["attachments"], skipped=[],
                     note="Inventory only. No attachment bytes.")
 
+    def _select(self, message_id, ids, *, original=False, fetch=True):
+        with self._message(_id(message_id)) as msg:
+            summary, body, _ = self._release(msg, reading=True)
+            selected = {}
+            if body is None:
+                return msg, summary, selected
+            for index, (info, item) in enumerate(zip(summary["attachments"], msg.attachments), 1):
+                if info["attachment_id"] not in ids:
+                    continue
+                if original and (item.part or info["format"] == "zip" or "pickup_note" in summary):
+                    raise NotFound()
+                if fetch and item.part and info["status"] == "available":
+                    data = item.part.fetch()
+                    if not isinstance(data, bytes) or len(data) != info["size"]:
+                        raise ValueError("Invalid deferred part")
+                    item = replace(item, content=data, part=None)
+                selected[info["attachment_id"]] = index, info, item
+        return msg, summary, selected
+
     def _document(self, message_id, attachment_id, member_id, limit, *, original=False):
         if not self.files_enabled or not (self.policy.originals if original else self.policy.attachments):
             raise NotFound()
-        for value in [attachment_id] + ([member_id] if member_id is not None else []):
-            if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
-                raise UserError()
-        msg = self.provider.get(_id(message_id), with_attachments=True)
-        summary, body, _ = self._release(msg, reading=True)
-        if body is None:
+        if not documents.valid_id(attachment_id) or (member_id is not None and not documents.valid_id(member_id)):
+            raise UserError()
+        if original and member_id is not None:
+            raise NotFound()
+        msg, summary, selected = self._select(message_id, [attachment_id], original=original)
+        if summary.get("security_withheld"):
             return dict(status="withheld", security_category=summary["security_category"], security_withheld=True), None
-        for index, (info, item) in enumerate(zip(summary["attachments"], msg.attachments), 1):
-            if info["attachment_id"] != attachment_id:
-                continue
-            if original and (info["format"] == "zip" or member_id is not None or "pickup_note" in summary):
-                raise NotFound()
-            result = documents.preview(self, msg, info, item, member_id, limit)
-            if not original or result["status"] != "ok" or "pickup_note" in result or result["truncated"]:
-                return result, None
-            return result, (msg, summary, index, info, item)
-        raise NotFound()
+        if attachment_id not in selected:
+            raise NotFound()
+        index, info, item = selected[attachment_id]
+        result = documents.preview(self, msg, info, item, member_id, limit)
+        if not original or result["status"] != "ok" or "pickup_note" in result or result["truncated"]:
+            return result, None
+        return result, (msg, summary, index, info, item)
 
     def attachment_preview(self, message_id, attachment_id, member_id=None, max_chars=20000):
         limit = _limit(max_chars, 500, self.policy.max_chars)
         return self._document(message_id, attachment_id, member_id, limit)[0]
+
+    def preview_budget(self, message_id, attachment_ids, max_chars=None):
+        _id(message_id)
+        count = documents.batch_size(attachment_ids)
+        limit = min(20000, self.policy.max_chars) if max_chars is None else max_chars
+        if type(limit) is not int or not 1 <= limit <= self.policy.max_chars:
+            raise UserError()
+        if self.policy.access != "read" or not self.policy.attachments:
+            raise NotFound()
+        return count, limit
+
+    def attachment_previews(self, message_id: str, attachment_ids: list[str], max_chars: int | None = None) -> dict:
+        count, limit = self.preview_budget(message_id, attachment_ids, max_chars)
+        msg, summary, selected = self._select(message_id, attachment_ids, fetch=limit >= count)
+        if summary.get("security_withheld"):
+            return dict(results=[dict(attachment_id=key, status="withheld", security_withheld=True,
+                                      security_category=summary["security_category"]) for key in attachment_ids])
+        return documents.previews(self, msg, selected, attachment_ids, limit)
 
 
 def configured() -> Guard:

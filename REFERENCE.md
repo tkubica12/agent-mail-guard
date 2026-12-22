@@ -25,7 +25,7 @@ Lists use semicolons. Omit unused allowlists; empty entries are invalid.
 | `MAIL_MAX_AGE_DAYS` | Receipt age, 1–36500 days; `0` disables the limit (default). When active, missing, invalid, timezone-less or future dates do not qualify. |
 | `MAIL_WITHHOLD` | Extra literal substrings, ignoring case and diacritics, e.g. `payroll;internal only`. Cannot override built-in rules. |
 | `MAIL_MAX_RESULTS`, `MAIL_MAX_CHARS`, `MAIL_MAX_MB` | Positive integer caps for page size, body characters and decoded attachment MiB. Defaults and maxima: 100, 200000, 25. |
-| `MAIL_ATTACHMENT_PREVIEWS` | Allow individual sanitized document and ZIP member previews. Off by default. |
+| `MAIL_ATTACHMENT_PREVIEWS` | Allow individual sanitized previews and [batches of up to five](#selective-previews) from one message. Off by default. |
 | `MAIL_ATTACHMENT_ORIGINALS` | Permit requests for a single unredacted original with separate owner approval. Off by default. Both features require `read` and an [isolated converter](#converter-host). |
 | `MAIL_STRIP_QUOTES`, `MAIL_STRIP_SIGNATURE` | Remove recognized reply history or signatures. Both off by default. |
 | `MAIL_ORIGINAL_LINKS` | Off by default. Adds `original_url` for eligible Gmail IDs using a fixed mail.google.com origin. No IMAP equivalent. |
@@ -95,24 +95,34 @@ text are masked; `redactions` includes replacements in removed history.
 
 ### Attachments
 
-**Upgrade first.** Turn off `MAIL_ALLOW_ATTACHMENTS` on all old replicas
+**Upgrading from v0.2.0:** no new setting, permission or owner-site change
+is required for the batch API. Deploy the guard first, then restart the
+updated MCP adapter to discover the new capability. Existing single-file
+clients and the authenticated converter contract still work. Refresh file IDs
+with `read` after an upgrade or provider change. Finish pending approvals
+before switching converter modes; a different mode invalidates the file grant.
+
+**From older bulk-download builds:** turn off `MAIL_ALLOW_ATTACHMENTS` on all old replicas
 and remove legacy download tools before rolling out the new guard, owner
 site and clients. The old setting is ignored; `attachments` in policy is
 always false. `/api/attachments` now returns **inventory only**, regardless
 of legacy flags. Do not keep a route to an older guard. Leave both new
 switches off until the converter and any approval path are ready.
 
-With either feature on, an eligible `read` includes `attachments` with
+`search` and `sync` include `has_attachments`, never a file list. With either
+feature on, an eligible `read` includes `attachments` with
 `attachment_id`, sanitized `name`, normalized `content_type`, `size` in
-bytes, `format` and `status`. IDs distinguish identical names and change
-with content or position. They confer no access. Reads may fetch all bytes
-from the provider to build this inventory. The guard does not parse documents
-until requested. Inventory is **not** a verdict on the contents. At most 100
+bytes, `format` and `status`. IDs are opaque, scoped to the message and
+position, and distinguish identical names. They confer no access.
+The guard does not convert documents until requested. Inventory is **not**
+a verdict on the contents. At most 100
 attachments per message. The smaller of `MAIL_MAX_MB` and 8 MiB applies to
 each selected file. `available` means eligible for inspection; `unsupported`,
 `limit` or `empty` means no content. Provider transport limits still apply.
 
-**Preview:** submit one pair of IDs to `/api/attachment_preview`. The guard
+#### Selective previews
+
+**One file:** submit one pair of IDs to `/api/attachment_preview`. The guard
 rechecks the message, sends only that attachment to the configured converter,
 then checks the returned text, names and tables against the local policy and
 configured detector before truncation. `status: "ok"` includes `name` and
@@ -143,7 +153,85 @@ external resource fetches or antivirus checks. Extraction is not a visual
 renderer: it can lose layout, hidden or overlapping content can be misread,
 and some valid files (including Office external relationships) are rejected.
 
-**One original:** configure the [owner site](#owner-site-setup) separately;
+**Several files:** with `access: "read"` and `attachment_previews: true`,
+look for `attachment_preview_batch` in `/api/policy`. It contains
+`max_files: 5`, `max_chars` (the configured `MAIL_MAX_CHARS`) and
+`max_bytes: 1048576`. If absent, use only the single-file interface when
+enabled. Send `POST /api/attachment_previews` with one `message_id` and
+**1–5 distinct** `attachment_ids` (each 64 lowercase hexadecimal characters)
+from the same `read`. No wildcard, `all`, `member_id` or original-file fields.
+For example, using values from a successful read:
+
+```python
+invoice, prices = message["attachments"][:2]
+request = {
+    "message_id": message["id"],
+    "attachment_ids": [invoice["attachment_id"], prices["attachment_id"]],
+    "max_chars": 12000,
+}
+```
+
+`results` has one entry per ID **in request order**, each with `attachment_id`
+and the same `status` and content fields as a single preview. Check every
+status. Unknown, changed or foreign IDs give `not_found`; a failed converter
+or invalid converter response gives `unavailable` for that item. A withheld
+message gives only `withheld` results, without identifying matching files.
+No result automatically requests consent. A ZIP contributes a **listing
+only**. Use the singular endpoint with one `member_id` from that listing to
+preview an entry. No other entry's contents are returned.
+
+`max_chars` is an optional **total**, not a per-file allowance. Supply an
+integer from 1 to the advertised maximum. The default is the smaller of
+20,000 and that maximum. Divide by the number of requested IDs, rounding
+down, with no redistribution: the example gives each file 6,000 characters.
+The share covers Markdown, JSON characters of `sheets` with Unicode unescaped,
+or the sum of member name lengths. A zero share or no complete row that fits
+gives `limit`. Screening, including the configured detector, precedes
+shortening. Pickup values recognized across successfully extracted selections
+can mask repeats in another result. If a tracking reference may also grant
+pickup, the guard withholds all extracted items in the batch. Unselected
+documents are not inspected.
+
+The complete serialized HTTP response, including IDs, metadata and JSON
+escapes, is capped at **1 MiB**. The guard reserves envelope space and divides
+the byte budget equally; an oversized entry becomes `limit`, not partial JSON.
+At most two conversions run concurrently per guard process across single
+and batch requests. Provider access and screening within a batch are serial.
+Invalid selections or budgets give `400`, a disabled batch or missing message
+`404`. Provider failure can fail the entire request. [Quotas](#quotas)
+charge per selected ID; `429` returns no partial results.
+
+#### Provider transfers
+
+Selecting a file controls **conversion**, not necessarily what travels from
+the provider to the guard. Each batch rechecks the message once, including
+the full body, available alternatives and all attachment names. The guard
+does not cache files between calls.
+
+- **Gmail via Connector Gateway:** search does not request file contents.
+  The existing two tools cannot fetch individual attachments. An inventory
+  read and a later batch each use one `gmail_GetEmail` with
+  `includeAttachments: true` (apart from transport retries). The guard may
+  receive all files each time, but converts only the selected ones.
+- **IMAP:** on servers advertising both `OBJECTID` and `BINARY`, the guard
+  can read MIME headers and the complete first body part, including text
+  alternatives, without the other payloads. This requires a single-line
+  `BODYSTRUCTURE`, canonical `multipart/mixed` framing and up to eight
+  subsequent base64 attachments. The guard checks the reconstructed length
+  against `RFC822.SIZE`. It relies on the server's immutable `EMAILID`,
+  folder, UIDVALIDITY, UID, position, metadata and decoded `BINARY.SIZE`
+  for preview IDs. Only matching, eligible sections are fetched with
+  `BODY.PEEK` and verified against encoded and decoded lengths. Inconsistent
+  section identity or incomplete selected data fails closed.
+- **Full transfer:** other IMAP layouts or missing capabilities use one
+  `BODY.PEEK[]` per message, not one per selected file. With original-file
+  requests enabled, IMAP always takes this path for inventory and file
+  operations. Full-transfer IDs bind the SHA-256 of the decoded contents.
+  Original approval always binds and rechecks exact bytes independently.
+
+#### One original
+
+Configure the [owner site](#owner-site-setup) separately;
 history access is not required. Only on explicit instruction prepare one
 eligible standalone PDF, DOCX, XLSX or CSV. The guard requires a complete
 successful preview check even if previews are disabled. Pickup notices,
@@ -165,15 +253,47 @@ approval cannot retrieve a file or relax its age limit.
 
 ### Converter host
 
-Run [the broker](converter/serve.py) on a **separate**, dedicated Linux
-x86-64 Debian/Ubuntu host without mail credentials, cloud identity or agent
-access. Do not run document parsers in Functions. A child with the same
-identity and network access is not an isolation boundary. Require working
+Choose **one** mode. Both start [a disposable reader](converter/isolate.sh)
+per conversion, never a document parser in the guard process. Use Linux
+x86-64 Debian/Ubuntu with working
 unprivileged user namespaces, `unshare`, `mount`, `prlimit`, `setpriv`,
 `capsh`, `/dev/shm`, and a clean CPython 3.12 runtime. Use an unprivileged
-service user. Keep the runtime, parser directory and code immutable and
-free of secrets. Keep the random broker credential (at least 32 printable
-ASCII characters without spaces) **outside** those directories.
+service user. Keep the interpreter, system libraries, reader code and reader
+dependency tree immutable and free of secrets, mail, other data and writable
+mounts. Never grant extra privileges or disable host protections to make the
+reader run. There is **no fallback** to another mode or an ordinary subprocess.
+
+**Direct local reader.** On a compatible host, set `MAIL_CONVERTER_PACKAGES`
+to a dedicated absolute directory containing only reader dependencies.
+Install them separately from the guard's virtual environment and never put
+that directory on the guard's Python path. Leave all broker settings unset.
+For example, with the directory prepared by an administrator:
+
+```sh
+export MAIL_CONVERTER_PACKAGES=/opt/reader-packages
+python3.12 -m pip install --only-binary=:all: --target "$MAIL_CONVERTER_PACKAGES" -r converter/requirements.txt
+```
+
+Run the [local guard](#local-imap) with this variable and enable previews
+only after a synthetic test. No broker, bearer token for the converter,
+queue or Azure account is required. The reader shares the host kernel; use
+the separate broker if you need a separate machine boundary. Allow for up
+to two readers (384 MiB of virtual address space each) per guard process
+in addition to the guard, classifier and message buffers.
+
+Native Linux was exercised with unprivileged CPython 3.12 on x86-64.
+`docker build --target local-reader -t agent-mail-guard-reader .` builds
+the optional image variant. It still requires the **container runtime**
+to permit all the isolation steps under the normal restrictions. Many
+default profiles do not. This variant is not a claim of Docker or Functions
+compatibility. The default image and Functions ZIP omit the reader. Use
+the external gateway for Azure Functions; direct execution on Flex
+Consumption is not supported by the package.
+
+**Separate broker.** Run [the broker](converter/serve.py) on a dedicated
+host without mail credentials, cloud identity or agent access. Keep its
+random credential (at least 32 printable ASCII characters without spaces)
+outside the mounted directories.
 
 ```sh
 python3.12 -m venv broker-env
@@ -197,8 +317,8 @@ concurrency, and deny all unnecessary egress. On the guard set
 - `MAIL_CONVERTER_TOKEN_FILE`: the separate shared credential. Plain HTTP
   is accepted only for loopback. Never give this credential to the agent.
 
-The broker starts [one disposable reader](converter/isolate.sh) per request,
-in private user, network, mount, IPC and PID namespaces. It drops capabilities
+**Isolation and limits (both modes).** Each reader runs in private user,
+network, mount, IPC and PID namespaces. It drops capabilities
 and uses a read-only chroot with libraries, interpreter, parser, dependencies
 and an entropy source. Input is stdin, not a path. Limits: 384 MiB virtual
 memory, 8 CPU seconds, 12 seconds wall time, 1 MiB output, 200,000 extracted
@@ -287,8 +407,10 @@ create the mailbox, app registration, gateway, consent, vault or source grants.
    The app checks `WEBSITE_HOSTNAME`, provider `aad` and membership in
    comma-separated `ALLOWED_CALLER_OBJECT_IDS`. It does not verify tokens
    independently. Never use this host as a standalone server.
-4. Build with Python 3.12 and `uv` using your approved Python index. With an
-   authenticated Azure CLI, deploy the prebuilt ZIP without remote build.
+4. Build with Python 3.12 and `uv` using your approved Python index. The
+   packager omits installer locks and command launchers that may contain
+   local build paths. With an authenticated Azure CLI, deploy the prebuilt
+   ZIP without remote build.
    For [embedded Horizon](#horizon), use its build command and ZIP instead.
 
 ```sh
@@ -315,12 +437,13 @@ The server chooses the mailbox and policy.
 
 | Path | JSON fields and defaults | Response |
 |---|---|---|
-| `/api/policy` | `{}` | `access`, `max_age_days`, `max_results`, `max_chars`, `max_mb`, `attachment_previews`, `attachment_originals`, `attachment_max_bytes`, `daily` caps and `exceptions`. No mail access or quota charge. |
+| `/api/policy` | `{}` | `access`, `max_age_days`, `max_results`, `max_chars`, `max_mb`, `attachment_previews`, optional `attachment_preview_batch`, `attachment_originals`, `attachment_max_bytes`, `daily` caps and `exceptions`. No mail access or quota charge. |
 | `/api/search` | `query=""`, `max_results=20`, `page_token=""` | `count`, `withheld`, `emails`, `next_page_token` |
 | `/api/sync` | `cursor=""`, `max_results=20` | `count`, `withheld`, `emails`, `next_cursor`, `has_more` |
-| `/api/read` | `message_id` required, `max_chars=20000` | Summary plus `cc`, `body`, `body_chars`, `body_truncated`, `redactions` |
+| `/api/read` | `message_id` required, `max_chars=20000` | Summary plus `cc`, `body`, `body_chars`, `body_truncated`, `redactions`, eligible `attachments` inventory |
 | `/api/attachments` | `message_id`, legacy `include_inline_images` and `max_mb` accepted | [Inventory](#attachments) only, never file bytes |
 | `/api/attachment_preview` | `message_id`, `attachment_id`, optional `member_id`, `max_chars=20000` | Screened document or ZIP listing |
+| `/api/attachment_previews` | `message_id`, `attachment_ids` (1–5 distinct), optional total `max_chars` | Ordered [per-file results](#selective-previews), ZIP listings only |
 | `/api/prepare_attachment` | `message_id`, `attachment_id` | File request code and polling ID, not permission |
 | `/api/attachment_status` | `request_id` | Status or one approved original for an isolated client |
 | `/api/prepare_exception` | `start_date`, `end_date`, `subject`, `max_results=1` | [Historical request](#historical-access) code and polling ID, not permission |
@@ -369,7 +492,10 @@ caps. When enabled, `mail_prepare_exception` and `mail_exception_status`
 allow requests and polling, **never approval**. If policy returns `404`,
 only the three basic tools are registered. No bulk download tool is exposed.
 
-`mail_attachment_preview` appears when enabled. For original files also
+`mail_attachment_preview` appears when enabled. `mail_attachment_previews`
+also requires `read` and the advertised `attachment_preview_batch` capability.
+It takes the same fields as the [batch API](#selective-previews).
+For original files also
 set `MAIL_GUARD_DOWNLOAD_DIR` on the adapter to an existing, absolute,
 operator-controlled private directory mounted into a restricted sandbox.
 The adapter **does not create a sandbox**. Isolate it from executable paths,
@@ -413,7 +539,10 @@ Local clients share a single bucket even after token rotation.
 Valid request shapes reserve an operation before provider access, including
 failed attempts. Before release, the guard charges the summary count (including
 withheld rows), one message per read or attachment response, and uncompressed
-JSON bytes including base64. File preparation and collection each count as
+JSON bytes including base64. **Batch previews** reserve one operation **and
+one message per requested ID** together before provider access, even for
+unavailable or withheld items. The final serialized JSON bytes are charged
+once before releasing any result. File preparation and collection each count as
 a message; status-only polls do not. Historical requests and polls charge operations
 and bytes but only returned rows count as messages. Retries can cost again.
 A limit blocks the entire result (`429`); storage failure prevents release
@@ -724,6 +853,10 @@ python -m unittest discover -s tests -v
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
+For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
+to the dedicated absolute [reader dependency directory](#converter-host)
+and run the suite as an unprivileged user. It exercises all five formats
+and a separate ZIP member selection. Otherwise that case is skipped.
 The [offline simulator](guard/simulate.py) reads one RFC 5322 message from
 stdin (up to 40 MiB). Repeat `--label` for folders and use `--received` with
 a timezone-aware ISO 8601 timestamp for age checks. It prints matching content;

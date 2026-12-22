@@ -256,6 +256,50 @@ class Documents(unittest.TestCase):
 
 
 class Broker(unittest.TestCase):
+    def test_direct_reader_never_switches_to_http_or_parses_on_failure(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True), \
+                patch("guard.documents.open_request") as send, patch.object(serve, "isolated") as launch:
+            packages = Path(temp).resolve()
+            for module in ("defusedxml", "pdfplumber"):
+                (packages/module).mkdir()
+                (packages/module/"__init__.py").touch()
+            os.environ["MAIL_CONVERTER_PACKAGES"] = str(packages)
+            guard = sample_guard(("bill.csv", CSV))
+            key = guard.read("test")["attachments"][0]["attachment_id"]
+            launch.assert_not_called()
+            launch.return_value = extract.response(CSV, "csv")
+            self.assertIn("Čaj", str(guard.attachment_preview("test", key)))
+            launch.assert_called_once_with(CSV, "csv", -1, packages)
+            launch.side_effect = RuntimeError("private")
+            with self.assertLogs(level="ERROR") as logs:
+                response = guard.attachment_previews("test", [key])
+            self.assertEqual(response["results"], [dict(attachment_id=key, status="unavailable")])
+            self.assertNotIn("private", str(logs.output))
+            for config in (dict(MAIL_CONVERTER_URL="https://example.org/convert"), dict(WEBSITE_HOSTNAME="example.org"),
+                           dict(MAIL_TOKEN_FILE=str(packages/"token")), dict(MAIL_CONVERTER_PACKAGES=".")):
+                with patch.dict(os.environ, config):
+                    self.assertRaises(ValueError, guard.attachment_preview, "test", key)
+            self.assertEqual(launch.call_count, 2)
+            send.assert_not_called()
+
+    @unittest.skipUnless(os.getenv("MAIL_TEST_READER_PACKAGES"), "requires a dedicated Linux reader install")
+    def test_unprivileged_linux_reader(self):
+        packages = os.environ["MAIL_TEST_READER_PACKAGES"]
+        with patch.dict(os.environ, {"MAIL_CONVERTER_PACKAGES": packages}, clear=True), \
+                patch("guard.documents.open_request", side_effect=AssertionError("Unexpected network call")):
+            g = sample_guard(("a.pdf", pdf("Tea 42")), ("b.docx", word()), ("c.xlsx", workbook()), ("d.csv", CSV),
+                             ("e.zip", zipped({"tea.csv": CSV, "other.pdf": pdf("Paper 70")})))
+            keys = [f["attachment_id"] for f in g.read("test")["attachments"]]
+            page, doc, sheet, table, archive = g.attachment_previews("test", keys)["results"]
+            self.assertIn("Tea 42", page["markdown"])
+            self.assertIn("Česká faktura", doc["markdown"])
+            self.assertEqual(sheet["sheets"][0]["name"], "Platby")
+            self.assertIn("Čaj", str(table["sheets"]))
+            self.assertNotIn("Paper 70", str(archive))
+            result = g.attachment_preview("test", keys[-1], archive["members"][1]["member_id"])
+            self.assertIn("Paper 70", result["markdown"])
+            self.assertNotIn("tea.csv", str(result))
+
     def test_loopback_auth_and_processing_failure(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
             token = os.urandom(24).hex()
@@ -339,7 +383,7 @@ class Original(unittest.TestCase):
         self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
 
     def test_changed_bytes_scope_detector_and_expiry_never_release(self):
-        for case in ("bytes", "sender", "policy", "attack", "outage", "expired", "converter", "quota"):
+        for case in ("bytes", "sender", "policy", "attack", "outage", "expired", "converter", "mode", "quota"):
             with self.subTest(case=case), self.subTest(stage="claim"):
                 with tempfile.TemporaryDirectory() as tmp, patch.dict(self.env, MAIL_APPROVAL_DB=str(Path(tmp)/"db")):
                     self.msg.attachments[0].content = CSV
@@ -358,6 +402,8 @@ class Original(unittest.TestCase):
                         self.detector.attack.side_effect = [False, True if case == "attack" else TimeoutError("private")]
                     elif case == "converter":
                         self.convert.side_effect = TimeoutError("private")
+                    elif case == "mode":
+                        self.env.update(MAIL_CONVERTER_PACKAGES=tmp)
                     elif case == "quota":
                         self.env.update(MAIL_DAILY_BYTES="5", MAIL_QUOTA_DB=str(Path(tmp)/"quota"))
                     with patch("guard.http.logging.error"), patch("time.time", return_value=4000000000) if case == "expired" else nullcontext():

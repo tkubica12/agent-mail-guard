@@ -4,7 +4,7 @@ import json
 import logging
 import time
 
-from . import exceptions
+from . import documents, exceptions
 from .approval import Busy, NotConfigured, SlowDown, Unavailable
 from .model import NotFound, StaleCursor, SyncUnavailable, UserError
 from .quota import Exceeded, configured_quota
@@ -18,6 +18,7 @@ ROUTES = {
     "prepare_attachment": {"message_id", "attachment_id"},
     "attachment_status": {"request_id"},
     "attachment_preview": {"message_id", "attachment_id", "member_id", "max_chars"},
+    "attachment_previews": {"message_id", "attachment_ids", "max_chars"},
     "sync": {"cursor", "max_results"},
     "search": {"query", "max_results", "page_token"},
     "read": {"message_id", "max_chars"},
@@ -28,6 +29,7 @@ ROUTES = {
 def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
     historical = operation in ("prepare_exception", "exception_status")
     original = operation in ("prepare_attachment", "attachment_status")
+    batch = operation == "attachment_previews"
     if operation not in ROUTES or (historical and not exceptions.enabled()):
         return 404, {"error": "Unknown operation."}
     if len(raw) > MAX_REQUEST:
@@ -40,17 +42,38 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
             raise ValueError()
         if operation in ("prepare_attachment", "attachment_preview") and "attachment_id" not in args:
             raise ValueError()
+        if batch and (not {"message_id", "attachment_ids"} <= args.keys() or
+                      "max_chars" in args and type(args["max_chars"]) is not int):
+            raise ValueError()
     except (ValueError, RecursionError):
         return 400, {"error": "Invalid JSON request."}
     if operation == "policy":
         try:
-            return 200, exceptions.describe(Policy.from_env())
+            policy = exceptions.describe(Policy.from_env())
+            if policy["attachment_previews"]:
+                policy["attachment_preview_batch"] = dict(max_files=documents.MAX_BATCH,
+                                                          max_chars=policy["max_chars"], max_bytes=documents.MAX_OUTPUT)
+            return 200, policy
         except (KeyError, ValueError):
+            return 503, {"error": "Policy unavailable."}
+    if batch:
+        try:
+            service = configured()
+            units, _ = service.preview_budget(**args)
+        except UserError:
+            return 400, {"error": "Invalid operation arguments."}
+        except NotFound:
+            return 404, {"error": "Unknown operation."}
+        except (ValueError, KeyError, ImportError):
+            logging.error("Mail configuration unavailable")
             return 503, {"error": "Policy unavailable."}
     try:
         quota = configured_quota(caller)
         if quota:
-            quota.charge(operations=1)
+            if batch:
+                quota.charge(operations=units, messages=units)
+            else:
+                quota.charge(operations=1)
     except Exceeded:
         return 429, {"error": "Daily limit reached."}
     except Exception:
@@ -58,7 +81,8 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         return 503, {"error": "Quota unavailable."}
     expires = None
     try:
-        service = configured()
+        if not batch:
+            service = configured()
         if historical or original:
             result, expires = exceptions.handle(service, operation, args, caller, local_id)
         else:
@@ -95,7 +119,7 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         return 502, {"error": "Mail service unavailable."}
     if quota:
         try:
-            messages = 0 if historical or (operation == "attachment_status" and "attachment" not in result) else 1
+            messages = 0 if batch or historical or (operation == "attachment_status" and "attachment" not in result) else 1
             quota.charge(messages=result.get("count", messages), bytes=len(json.dumps(result).encode()))
         except Exceeded:
             return 429, {"error": "Daily limit reached."}

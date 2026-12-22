@@ -2,15 +2,21 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request
 
 from .approval import digest
 from .azure import managed_identity_token, open_request
-from .model import NotFound
+from .model import NotFound, UserError
 from .numbers import number_spans
 from .pickup import Pickup
 from .sanitizer import REDACTED, assess, fold, normalize, redact
@@ -18,6 +24,9 @@ from .text import neutralize_markup
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_OUTPUT = 1024 * 1024
+MAX_BATCH = 5
+MAX_PARALLEL = 2
+_slots = threading.BoundedSemaphore(MAX_PARALLEL)
 TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -25,6 +34,17 @@ TYPES = {
     "csv": "text/csv",
     "zip": "application/zip",
 }
+
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def batch_size(ids):
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH
+            or not all(map(valid_id, ids)) or len(set(ids)) != len(ids)):
+        raise UserError()
+    return len(ids)
 
 
 def filename(name, index):
@@ -54,8 +74,9 @@ def inventory(msg, policy, pickup):
         raise ValueError("Too many attachments")
     for index, item in enumerate(msg.attachments, 1):
         kind = kind_of(item)
-        size = len(item.content)
-        key = digest([msg.id, index, item.name, item.content_type, item.inline, hashlib.sha256(item.content).hexdigest()])
+        size = item.part.size if item.part else len(item.content)
+        identity = [item.part.identity, size] if item.part else hashlib.sha256(item.content).hexdigest()
+        key = digest([msg.id, index, item.name, item.content_type, item.inline, identity])
         status = "available"
         if kind == "unsupported" or (kind == "zip" and not policy.attachments):
             status = "unsupported"
@@ -69,6 +90,23 @@ def inventory(msg, policy, pickup):
 
 
 def convert(raw, kind, member):
+    if "MAIL_CONVERTER_PACKAGES" in os.environ:
+        if any(key in os.environ for key in ("MAIL_CONVERTER_URL", "MAIL_CONVERTER_RESOURCE",
+                                              "MAIL_CONVERTER_TOKEN_FILE", "FUNCTIONS_WORKER_RUNTIME", "WEBSITE_HOSTNAME")):
+            raise ValueError("Configure exactly one supported converter")
+        packages = Path(os.environ["MAIL_CONVERTER_PACKAGES"])
+        if not packages.is_absolute() or packages.resolve(strict=True) != packages:
+            raise ValueError("Use an absolute, dedicated reader directory")
+        protected = [Path(__file__).resolve()]
+        protected.extend(Path(os.environ[key]).resolve() for key in (
+            "MAIL_TOKEN_FILE", "IMAP_USER_FILE", "IMAP_PASSWORD_FILE", "MAIL_PROMPT_TOKEN_FILE",
+            "MAIL_QUOTA_DB", "MAIL_APPROVAL_DB") if key in os.environ)
+        if (packages.name in ("site-packages", "dist-packages") or any(p.is_relative_to(packages) for p in protected)
+                or not all((packages / module / "__init__.py").is_file() for module in ("defusedxml", "pdfplumber"))):
+            raise ValueError("Use a reader-only dependency directory")
+        from converter.serve import isolated
+        return json.loads(isolated(raw, kind, member, packages))
+
     url = os.environ["MAIL_CONVERTER_URL"]
     parsed = urlsplit(url)
     if (parsed.path != "/convert" or not parsed.hostname or parsed.username is not None or parsed.fragment
@@ -179,10 +217,17 @@ def _render(blocks, clean):
     return "\n".join(lines).strip(), sheets
 
 
+def _check_member(record):
+    if not isinstance(record, list) or len(record) != 3:
+        raise ValueError("Invalid archive entry")
+    name, size, kind = record
+    if (not isinstance(name, str) or type(size) is not int or not 0 <= size <= MAX_FILE
+            or kind not in ("csv", "pdf", "docx", "xlsx", "unsupported")):
+        raise ValueError("Invalid archive entry")
+
+
 def _member(key, index, record, clean):
     name, size, kind = record
-    if (type(size) is not int or not 0 <= size <= MAX_FILE or kind not in ("csv", "pdf", "docx", "xlsx", "unsupported")):
-        raise ValueError("Invalid archive entry")
     return dict(member_id=digest([key, index]), name=filename(clean(name), index+1), size=size, format=kind,
                 status="unsupported" if kind == "unsupported" else "empty" if not size else "available")
 
@@ -191,7 +236,17 @@ def _withheld(category):
     return dict(status="withheld", security_withheld=True, security_category=category)
 
 
-def preview(guard, msg, info, item, member_id, limit):
+@dataclass
+class _Document:
+    info: dict
+    member: int
+    records: list
+    blocks: list
+    texts: list[str]
+    tables: list
+
+
+def _extract(info, item, member_id=None):
     key, kind = info["attachment_id"], info["format"]
     if info["status"] != "available":
         return dict(status=info["status"])
@@ -200,7 +255,12 @@ def preview(guard, msg, info, item, member_id, limit):
         member = next((i for i in range(32) if digest([key, i]) == member_id), -1)
         if kind != "zip" or member < 0:
             raise NotFound()
-    doc = convert(item.content, kind, member)
+    if not _slots.acquire(timeout=16):
+        raise TimeoutError("Converter busy")
+    try:
+        doc = convert(item.content, kind, member)
+    finally:
+        _slots.release()
     status = doc["status"]
     if status in ("unsupported", "invalid", "limit", "no_text", "encrypted"):
         return dict(status=status)
@@ -212,6 +272,8 @@ def preview(guard, msg, info, item, member_id, limit):
     if (not isinstance(records, list) or not isinstance(blocks, list)
             or len(records) > 32 or len(blocks) > 2000 or not (records if listing else blocks)):
         raise ValueError("Invalid conversion")
+    for record in records:
+        _check_member(record)
     expected = records[member][2] if member >= 0 else kind
     allowed = {"csv": {"sheet"}, "xlsx": {"sheet"}, "pdf": {"page"}, "zip": set(),
                "docx": {"p", "table", "h1", "h2", "h3", "h4", "h5", "h6"}}
@@ -221,32 +283,55 @@ def preview(guard, msg, info, item, member_id, limit):
     fields = [item.name, *(entry[0] for entry in records), *_fields(blocks, tables)]
     if len(fields) > 12050 or sum(map(len, fields)) > 205000:
         return dict(status="limit")
-    texts = [normalize(t) for t in fields]
+    return _Document(info, member, records, blocks, [normalize(t) for t in fields], tables)
+
+
+def _pickup(msg, documents):
+    fields = [msg.subject, msg.text, msg.snippet, msg.sender, msg.sender_name, msg.to, msg.cc, *msg.labels,
+              *msg.alternatives, *(a.name for a in msg.attachments)]
+    tables = []
+    for doc in documents:
+        fields.extend(doc.texts)
+        tables.extend(doc.tables)
+    fields.extend(" | ".join(row) for grid in tables for row in grid)
+    return Pickup(fields, tables)
+
+
+def _screen(guard, msg, doc, limit, *, batch=False, shared=None):
+    info, member, records, blocks, texts = doc.info, doc.member, doc.records, doc.blocks, doc.texts
+    key, kind = info["attachment_id"], info["format"]
+    listing = kind == "zip" and member < 0
     raw = " ".join(texts)
-    pickup = Pickup([msg.subject, msg.text, msg.snippet, msg.sender, msg.sender_name, msg.to, msg.cc, *msg.labels,
-                     *msg.alternatives, *(a.name for a in msg.attachments),
-                     *texts, *(" | ".join(row) for grid in tables for row in grid)], tables)
+    pickup = _pickup(msg, [doc])
     decision = assess(text=raw, deny=guard.policy.deny, pickup=pickup)
     if decision.withheld:
         return _withheld(decision.category)
+    if shared and shared.ambiguous:
+        return _withheld("pickup_credential")
     # A number can straddle several cells or pages. Mask every field it crosses.
     spans = iter(sorted(number_spans(raw, fold(raw))))
     span = next(spans, None)
     offset, masked = 0, set()
-    for value, text in zip(fields, texts):
+    for text in texts:
         end = offset + len(text)
         while span and span[0] < end:
             if span[0] < offset or span[1] > end:
-                masked.add(value)
+                masked.add(text)
             if span[1] > end:
                 break
             span = next(spans, None)
         offset = end + 1
 
     def clean(value):
+        value = normalize(value)
         if value in masked:
             return REDACTED
-        return redact(pickup.mask(neutralize_markup(normalize(value))), pickup=pickup)[0]
+        text = pickup.mask(neutralize_markup(value))
+        # A credential labeled in one selected document may recur in another.
+        # Shared context may only remove data, never relax per-file screening.
+        if shared and shared.pattern and shared.pattern.search(fold(text)):
+            text = shared.mask(text)
+        return redact(text, pickup=pickup)[0]
 
     result = dict(status="ok", format=kind, name=filename(clean(info["name"]), 1))
     if pickup.active:
@@ -256,7 +341,7 @@ def preview(guard, msg, info, item, member_id, limit):
     elif member >= 0:
         result["member"] = _member(key, member, records[member], clean)
     markdown, sheets = _render(blocks, clean)
-    visible = [result["name"], *(clean(t) for t in fields), markdown]
+    visible = [result["name"], *(clean(t) for t in texts), markdown]
     decision = assess(text="\n".join(visible), deny=guard.policy.deny, pickup=pickup)
     if not decision.withheld:
         decision = guard._inspect(visible)
@@ -267,15 +352,20 @@ def preview(guard, msg, info, item, member_id, limit):
             return dict(status="limit")
         return result
     if sheets:
-        remaining = limit
+        remaining = limit - 2 if batch else limit
         result.update(sheets=[], truncated=False)
         for sheet in sheets:
             field = "cells" if "cells" in sheet else "rows"
             values = sheet.pop(field)
-            remaining -= len(json.dumps(sheet, ensure_ascii=False))
+            if not batch:
+                remaining -= len(json.dumps(sheet, ensure_ascii=False))
             sheet[field] = []
+            if batch:
+                remaining -= len(json.dumps(sheet, ensure_ascii=False)) + (2 if result["sheets"] else 0)
             for row in values:
                 remaining -= len(json.dumps(row, ensure_ascii=False))
+                if batch and sheet[field]:
+                    remaining -= 2
                 if remaining < 0:
                     result["truncated"] = True
                     break
@@ -291,3 +381,51 @@ def preview(guard, msg, info, item, member_id, limit):
     else:
         return dict(status="no_text")
     return result
+
+
+def preview(guard, msg, info, item, member_id, limit):
+    doc = _extract(info, item, member_id)
+    return _screen(guard, msg, doc, limit) if isinstance(doc, _Document) else doc
+
+
+def previews(guard, msg, selected, ids, limit):
+    share = limit // len(ids)
+
+    def extract_one(key):
+        if key not in selected:
+            return dict(status="not_found")
+        if not share:
+            return dict(status="limit")
+        _, info, item = selected[key]
+        try:
+            return _extract(info, item)
+        except (OSError, HTTPException, subprocess.TimeoutExpired, RuntimeError, ValueError, LookupError, TypeError, ImportError):
+            logging.error("Attachment conversion unavailable")
+            return dict(status="unavailable")
+
+    # Only conversion runs in parallel. Provider access and the detector stay serial.
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
+        pending = list(pool.map(extract_one, ids))
+    documents = [doc for doc in pending if isinstance(doc, _Document)]
+    try:
+        shared = _pickup(msg, documents) if len(documents) > 1 else None
+    except ValueError:
+        logging.error("Attachment credential assessment unavailable")
+        pending = [_withheld("unprocessable") if isinstance(doc, _Document) else doc for doc in pending]
+        shared = None
+    results = []
+    # Reserve the JSON envelope and all separators before sizing each result.
+    byte_share = (MAX_OUTPUT - len(json.dumps({"results": []}))) // len(ids) - 2
+    for key, doc in zip(ids, pending):
+        output = doc
+        if isinstance(doc, _Document):
+            try:
+                output = _screen(guard, msg, doc, share, batch=True, shared=shared)
+            except ValueError:
+                logging.error("Attachment screening unavailable")
+                output = _withheld("unprocessable")
+        result = dict(attachment_id=key, **output)
+        if len(json.dumps(result).encode()) > byte_share:
+            result = dict(attachment_id=key, status="limit")
+        results.append(result)
+    return dict(results=results)

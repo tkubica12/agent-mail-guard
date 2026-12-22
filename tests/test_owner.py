@@ -265,9 +265,12 @@ class Owner(Site):
                      "MAIL_GUARD_DOWNLOAD_DIR": str(downloads)})
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
-                tools = {t.name for t in (await session.list_tools()).tools}
+                tools = {t.name: t for t in (await session.list_tools()).tools}
                 self.assertNotIn("mail_download_attachments", tools)
                 self.assertNotIn("mail_prepare_exception", tools)
+                batch = "mail_attachment_previews"
+                selection = tools[batch].input_schema["properties"]["attachment_ids"]
+                self.assertEqual((selection["minItems"], selection["maxItems"], selection["uniqueItems"]), (1, 5, True))
 
                 async def call(name, **args):
                     result = await session.call_tool("mail_" + name, args)
@@ -278,6 +281,15 @@ class Owner(Site):
                 items = (await call("read", message_id="a"))["attachments"]
                 args = dict(message_id="a", attachment_id=items[1]["attachment_id"])
                 self.assertIn("Čaj", str(await call("attachment_preview", **args)))
+                ids = [item["attachment_id"] for item in reversed(items)]
+                rows = (await call("attachment_previews", message_id="a", attachment_ids=ids))["results"]
+                self.assertEqual([row["attachment_id"] for row in rows], ids)
+                self.assertIn("Čaj", str(rows[0]))
+                self.assertIn("paper", str(rows[1]))
+                for changes in (dict(attachment_ids=ids*2), dict(all=True), dict(member_id="1"*64), dict(max_chars=0)):
+                    response = await session.call_tool(batch, {**dict(message_id="a", attachment_ids=ids), **changes})
+                    self.assertTrue(response.is_error)
+                self.assertFalse(list(downloads.iterdir()))
                 self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
                 request = await call("prepare_attachment", **args)
                 key = dict(request_id=request["request_id"])

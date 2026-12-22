@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -18,12 +19,20 @@ class SyncUnavailable(Exception):
     """A transient failure must not advance a consumer checkpoint."""
 
 
+@dataclass(frozen=True)
+class DeferredPart:
+    identity: str
+    size: int
+    fetch: Callable[[], bytes]
+
+
 @dataclass
 class Attachment:
     name: str
     content_type: str
     content: bytes
     inline: bool = False
+    part: DeferredPart | None = None
 
 
 @dataclass

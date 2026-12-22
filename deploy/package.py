@@ -64,7 +64,9 @@ def build(output: Path, index: str, owner: bool = False, horizon: Path | None = 
             for name, data in assets.items():
                 write_file(archive, name, data)
             for path in sorted(packages.rglob("*")):
-                if path.is_file() and "__pycache__" not in path.parts:
+                # uv's console launchers can embed the build host's interpreter path.
+                parts = path.relative_to(packages).parts
+                if path.is_file() and parts[0] not in (".lock", "bin", "Scripts") and "__pycache__" not in parts:
                     write_file(archive, path.relative_to(work).as_posix(), path.read_bytes())
 
 

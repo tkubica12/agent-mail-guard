@@ -16,9 +16,10 @@ from waitress import create_server
 
 import function_app
 import local_server
+import mail_reader
 from guard.http import dispatch
 from guard.model import Message, NotFound, SearchPage, SyncPage
-from guard.service import Guard
+from guard.service import Guard, Policy
 
 
 class Provider:
@@ -85,7 +86,8 @@ class Hosts(unittest.TestCase):
             self.assertEqual(function_app.search(request(provider="other")).status_code, 403)
             self.configure.assert_not_called()
             for route in (function_app.prepare_exception, function_app.exception_status, function_app.policy,
-                          function_app.attachment_preview, function_app.prepare_attachment, function_app.attachment_status):
+                          function_app.attachment_preview, function_app.attachment_previews,
+                          function_app.prepare_attachment, function_app.attachment_status):
                 self.assertEqual(route(request("other")).status_code, 403)
                 self.assertEqual(route(request(provider="google")).status_code, 403)
             for route, body in [(function_app.policy, b"{}"), (function_app.search, b"{}"), (function_app.sync, b"{}"), (function_app.read, b'{"message_id":"abc"}'),
@@ -94,6 +96,12 @@ class Hosts(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
                 self.assertNotIn(b"private", response.get_body())
+            self.configure.return_value = Guard(Provider(), Policy(attachments=True))
+            selection = dict(message_id="abc", attachment_ids=["1"*64])
+            response = function_app.attachment_previews(request(body=json.dumps(selection).encode()))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(response.get_body())["results"], [dict(attachment_id="1"*64, status="not_found")])
 
     def test_local_ignores_identity_headers(self):
         self.assertRaises(ValueError, local_server.application, b"short")
@@ -109,6 +117,15 @@ class Hosts(unittest.TestCase):
             app(env, lambda code, headers: status.append(int(code[:3])))
         self.assertEqual(status, [401, 401, 200, 405, 404])
         self.configure.assert_called_once()
+
+    def test_older_guard_does_not_advertise_batch_tool(self):
+        policy = dict(access="read", attachment_previews=True)
+        with patch.object(mail_reader, "_call", return_value=policy), \
+                patch.object(mail_reader, "server", mail_reader.MailServer("test")):
+            mail_reader.register()
+            names = {t.name for t in asyncio.run(mail_reader.server.list_tools())}
+        self.assertIn(mail_reader.prefix + "_attachment_preview", names)
+        self.assertNotIn(mail_reader.prefix + "_attachment_previews", names)
 
     def test_stdio_to_loopback(self):
         token = secrets.token_urlsafe()

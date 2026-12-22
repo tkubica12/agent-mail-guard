@@ -47,6 +47,11 @@ def attachment_preview(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "attachment_preview")
 
 
+@app.route(route="attachment_previews", methods=["POST"])
+def attachment_previews(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "attachment_previews")
+
+
 @app.route(route="prepare_attachment", methods=["POST"])
 def prepare_attachment(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "prepare_attachment")

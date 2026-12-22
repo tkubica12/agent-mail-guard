@@ -1,4 +1,4 @@
-"""Private loopback broker. This process never imports document parsers."""
+"""Disposable reader launcher and optional loopback broker. Never import parsers here."""
 
 import hmac
 import os
@@ -13,7 +13,9 @@ MAX_OUTPUT = 1024 * 1024
 
 def isolated(data, kind, member, packages):
     if sys.platform != "linux" or os.geteuid() == 0 or sys.version_info[:2] != (3, 12):
-        raise RuntimeError("Use a non-root Linux broker with Python 3.12")
+        raise RuntimeError("Use a non-root Linux host with Python 3.12")
+    if not 0 < len(data) <= MAX_INPUT or kind not in ("csv", "xlsx", "docx", "pdf", "zip") or not -1 <= member < 32:
+        raise ValueError("Invalid conversion request")
     here = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile(dir="/dev/shm") as output:
         process = subprocess.run([

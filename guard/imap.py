@@ -7,12 +7,15 @@ import os
 import re
 import ssl
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
+from email.parser import BytesHeaderParser
 from email.utils import parseaddr
+from functools import partial
 
 from .azure import key_vault_secret
-from .model import Attachment, Message, NotFound, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
+from .model import Attachment, DeferredPart, Message, NotFound, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
 from .query import HEADERS, Query, parse_query, quote, render
 from .sanitizer import fold
 from .text import html_text
@@ -22,7 +25,13 @@ SKIP = {"spam", "junk", "trash", "kos", "bin", "deleted", "deleted items", "dele
         "odstranene", "smazane", "nevyzadana posta"}
 INFO = "(UID INTERNALDATE RFC822.SIZE FLAGS)"
 BODY = "(UID BODY.PEEK[])"
-ALLOWED_FETCH = {INFO, BODY} | {f"(UID BODY.PEEK[HEADER.FIELDS ({field})])" for field in HEADERS}
+STRUCTURE = "(UID EMAILID BODYSTRUCTURE)"
+HEADER = "(UID EMAILID BODY.PEEK[HEADER])"
+SECTIONS = {i: f"(UID EMAILID BODY.PEEK[{i}])" for i in range(1, 10)}
+MIME = {1: "(UID EMAILID BODY.PEEK[1.MIME])"}
+MIME.update({i: f"(UID EMAILID BODY.PEEK[{i}.MIME] BINARY.SIZE[{i}])" for i in range(2, 10)})
+ALLOWED_FETCH = {INFO, BODY, STRUCTURE, HEADER, *SECTIONS.values(), *MIME.values()}
+ALLOWED_FETCH.update(f"(UID BODY.PEEK[HEADER.FIELDS ({field})])" for field in HEADERS)
 
 
 class ReadOnlyIMAP(imaplib.IMAP4_SSL):
@@ -221,12 +230,130 @@ def _parse(msg: Message, raw: bytes, export: bool):
     return msg
 
 
-def _load(client, folder, generation, info, export=False):
+def _layout(meta, uid):
+    # Only the single-line, literal-free subset. Quoted parameters, including
+    # filenames, cannot change the number or position of body parts.
+    if not isinstance(meta, bytes) or len(meta) > 65536:
+        return None
+    stack = [[]]
+    for match in re.finditer(rb'"(?:[^"\\]|\\.)*"|[()]|[^()"\s{}]+|\S', meta):
+        token = match[0]
+        if token == b"(":
+            if len(stack) > 12:
+                return None
+            stack.append([])
+            continue
+        elif token == b")":
+            if len(stack) == 1:
+                return None
+            token = stack.pop()
+        elif token in (b'{', b'}', b'"'):
+            return None
+        stack[-1].append(token)
+    if len(stack) != 1 or len(stack[0]) != 2:
+        return None
+    fields = stack[0][1]
+    if not isinstance(fields, list) or len(fields) != 6 or not all(isinstance(k, bytes) for k in fields[::2]):
+        return None
+    row = dict(zip(fields[::2], fields[1::2]))
+    identity, tree = row.get(b"EMAILID"), row.get(b"BODYSTRUCTURE")
+    if (row.get(b"UID") != str(uid).encode() or not isinstance(identity, list) or len(identity) != 1
+            or not isinstance(identity[0], bytes) or not re.fullmatch(rb"[a-zA-Z0-9_-]{1,255}", identity[0])
+            or not isinstance(tree, list)):
+        return None
+    sizes = []
+    for index, part in enumerate(tree, 1):
+        if not isinstance(part, list):
+            if sizes and part.upper() == b'"MIXED"':
+                return identity[0].decode("ascii"), sizes
+            return None
+        if index == 1:
+            continue  # This part, including all alternatives, is always read in full.
+        if (index not in SECTIONS or len(part) < 7 or part[5] not in (b'"BASE64"', b'"base64"')
+                or not isinstance(part[6], bytes) or not re.fullmatch(rb"[0-9]{1,8}", part[6])):
+            return None
+        sizes.append(int(part[6]))
+    return None
+
+
+def _section(client, uid, identity, command, section):
+    record = next((r for r in _fetch(client, [uid], command) if r[2] is not None), None)
+    if (not record or not isinstance(record[2], bytes) or b"BODY[" + section + b"]" not in record[1]
+            or b"EMAILID (" + identity.encode() + b")" not in record[1]):
+        raise RuntimeError("Missing IMAP section")
+    return record[1], record[2]
+
+
+def _payload(client, uid, identity, index, octets, size):
+    _, raw = _section(client, uid, identity, SECTIONS[index], str(index).encode())
+    if len(raw) != octets:
+        raise RuntimeError("Incomplete IMAP section")
+    data = base64.b64decode(raw.replace(b"\r\n", b""), validate=True)
+    if len(data) != size:
+        raise RuntimeError("IMAP size mismatch")
+    return data
+
+
+def _partial(client, msg, uid, size, export):
+    if not {"OBJECTID", "BINARY"}.issubset(getattr(client, "capabilities", ())):
+        return None
+    response = _ok(client.uid("FETCH", str(uid), STRUCTURE))
+    layout = _layout(response[0], uid) if len(response) == 1 else None
+    if layout is None:
+        return None
+    identity, sizes = layout
+    _, header = _section(client, uid, identity, HEADER, b"HEADER")
+    parser = BytesHeaderParser(policy=policy.default)
+    root = parser.parsebytes(header)
+    boundary = root.get_boundary()
+    if (root.get_content_type() != "multipart/mixed" or root.get_filename() or root.defects
+            or root.get_content_disposition() == "attachment" or not boundary
+            or not re.fullmatch(r"[A-Za-z0-9'()+_,./:=?-]{1,70}", boundary)):
+        return None
+    delimiter = b"--" + boundary.encode("ascii")
+    _, first = _section(client, uid, identity, MIME[1], b"1.MIME")
+    body = parser.parsebytes(first)
+    if (body.get_content_type() not in ("text/plain", "text/html", "multipart/alternative")
+            or body.get_filename() or body.get_content_disposition() == "attachment" or body.defects):
+        return None
+    _, text = _section(client, uid, identity, SECTIONS[1], b"1")
+    frames = [header, delimiter, b"\r\n", first, text, b"\r\n"]
+    parts = []
+    for index, octets in enumerate(sizes, 2):
+        section = str(index).encode()
+        meta, mime = _section(client, uid, identity, MIME[index], section + b".MIME")
+        length = re.search(rb"\bBINARY\.SIZE\[" + section + rb"\] ([0-9]{1,8})\b", meta)
+        part = parser.parsebytes(mime)
+        if (not length or int(length[1]) > octets or part.defects or part.get_content_disposition() != "attachment"
+                or part.get("Content-Transfer-Encoding", "").lower() != "base64"
+                or part.get_content_maintype() in ("message", "multipart")):
+            return None
+        decoded = int(length[1])
+        parts.append(DeferredPart(identity, decoded, partial(_payload, client, uid, identity, index, octets, decoded)))
+        frames.extend((delimiter, b"\r\n", mime, b"\r\n"))
+    frames.extend((delimiter, b"--\r\n"))
+    # Require canonical framing. Never release an incomplete reconstruction.
+    if sum(map(len, frames)) + sum(sizes) != size:
+        return None
+    result = _parse(replace(msg, attachments=[], alternatives=[]), b"".join(frames), False)
+    if not result.complete or len(result.attachments) != len(parts):
+        return None
+    if export:
+        for attachment, part in zip(result.attachments, parts):
+            attachment.part = part
+    return result
+
+
+def _load(client, folder, generation, info, export=False, *, selective=False):
     stamp, uid, size, unread = info
     msg = Message(_encode_id(folder, generation, uid), date=stamp.isoformat(), unread=unread, labels=[_label(folder)])
     if size > MAX_BYTES:
         msg.complete = False
         return msg
+    if selective or not export:
+        result = _partial(client, msg, uid, size, export)
+        if result is not None:
+            return result
     record = next(_fetch(client, [uid], BODY), None)
     if not record:
         raise NotFound()
@@ -251,9 +378,13 @@ class ImapBackend:
         with ReadOnlyIMAP(os.environ["IMAP_HOST"], int(os.getenv("IMAP_PORT", "993")),
                           ssl_context=ssl.create_default_context(), timeout=60) as client:
             client.login(quote(user), password)
+            # imaplib caches the greeting's capabilities, not the authenticated set.
+            advertised = _ok(client.capability())[-1]
+            client.capabilities = tuple(advertised.decode("ascii").upper().split())
             yield client
 
-    def get(self, message_id: str, *, with_attachments: bool = False) -> Message:
+    @contextmanager
+    def _open(self, message_id):
         folder, generation, uid = _decode_id(message_id)
         with self._connect() as client:
             if _examine(client, folder) != generation:
@@ -261,7 +392,16 @@ class ImapBackend:
             info = next(_info(client, [uid]), None)
             if not info:
                 raise NotFound()
-            return _load(client, folder, generation, info, with_attachments)
+            yield client, folder, generation, info
+
+    def get(self, message_id: str, *, with_attachments: bool = False) -> Message:
+        with self._open(message_id) as args:
+            return _load(*args, export=with_attachments)
+
+    @contextmanager
+    def preview_message(self, message_id: str):
+        with self._open(message_id) as args:
+            yield _load(*args, export=True, selective=True)
 
     def sync(self, state: dict | None, wanted: int) -> SyncPage:
         positions, pending = {}, False

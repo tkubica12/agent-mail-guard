@@ -10,9 +10,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from guard.http import dispatch
-from guard.model import Message
+from guard.model import Attachment, Message
 from guard.quota import BlobStore, Exceeded, Quota, SQLiteStore
-from guard.service import Guard
+from guard.service import Guard, Policy
 from test_policy import Fake
 
 
@@ -113,6 +113,37 @@ class Quotas(unittest.TestCase):
             HTTPError("", 412, "", {}, None), latest,
         ]):
             self.assertRaises(Exceeded, quota.charge, operations=1)
+
+    def test_batch_charges_each_id_before_mail_then_exact_bytes_before_release(self):
+        provider = Fake(Message("a", text="Order", attachments=[Attachment("bill.pdf", "application/pdf", b"synthetic")]))
+        guard = Guard(provider, Policy(attachments=True))
+        ids = [guard.read("a")["attachments"][0]["attachment_id"], "1"*64]
+        raw = json.dumps(dict(message_id="a", attachment_ids=ids)).encode()
+        self.enterContext(patch("guard.documents.convert", return_value=dict(status="ok", blocks=[["page", "Žlutý sešit"]])))
+        result = guard.attachment_previews("a", ids)
+        self.assertEqual([r["status"] for r in result["results"]], ["ok", "not_found"])
+        size = len(json.dumps(result).encode())
+        with tempfile.TemporaryDirectory() as folder, patch("guard.http.configured", return_value=guard), \
+                patch.dict("os.environ", {"MAIL_QUOTA_DB": str(Path(folder)/"state.sqlite")}, clear=True) as env:
+            for field in ("OPERATIONS", "MESSAGES", "BYTES"):
+                with self.subTest(field=field), patch.dict(env, MAIL_MAILBOX_ID=field,
+                        **{"MAIL_DAILY_" + field: str(size-1 if field == "BYTES" else 1)}):
+                    provider.calls.clear()
+                    status, response = dispatch("attachment_previews", raw)
+                    self.assertEqual(status, 429)
+                    self.assertNotIn("results", response)
+                    self.assertEqual(len(provider.calls), int(field == "BYTES"))
+            env.update(MAIL_MAILBOX_ID="exact", MAIL_DAILY_OPERATIONS="2", MAIL_DAILY_MESSAGES="2",
+                       MAIL_DAILY_BYTES=str(size))
+            self.assertEqual(dispatch("attachment_previews", raw, caller=None)[0], 200)
+            self.assertEqual(dispatch("read", b'{"message_id":"a"}')[0], 429)
+            key = Quota(None, "exact", "local", {}).key
+            db = sqlite3.connect(env["MAIL_QUOTA_DB"])
+            try:
+                counters, = db.execute("SELECT counters FROM quotas WHERE key=?", (key,)).fetchone()
+            finally:
+                db.close()
+            self.assertEqual(json.loads(counters), dict(operations=2, messages=2, bytes=size))
 
     def test_missing_container_or_corrupt_state_never_resets(self):
         store = BlobStore("https://example.blob.core.windows.net/test")

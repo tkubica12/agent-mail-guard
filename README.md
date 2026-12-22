@@ -48,12 +48,23 @@ unavailable, the guard withholds the content or rejects the request.
 ### Read an invoice without downloading the file
 
 [Document previews and original files](REFERENCE.md#attachments) are separate
-options, both **off by default**. With previews enabled, a read lists the
-files. The agent can request one by ID, even if two share the same name.
+options, both **off by default**. Suppose a message contains an invoice,
+a price list and a photo. Search reports that the message has attachments.
+With previews enabled, `read` returns the sanitized body and a list of files
+with IDs, names, sizes, formats and statuses. Neither step converts a file.
+
+The agent can select just the invoice, or [request up to five files](REFERENCE.md#selective-previews)
+from that message by ID, even if names repeat. Each gets its own result and
+shares a total output budget. Only selected, eligible files go to the reader.
+Some providers still [transfer the whole message](REFERENCE.md#provider-transfers)
+to the guard.
+
 An isolated, offline process extracts text from PDF pages, Word headings and
 tables, or Excel and CSV rows. Complex worksheets keep cell addresses and
-merged ranges. A ZIP lists its entries; the agent can preview one supported
-document at a time. No images, OCR, nested archives or bulk downloads.
+merged ranges. A ZIP lists its entries first; the agent can then preview one
+supported document at a time. No images, OCR, nested archives or bulk downloads.
+On [compatible Linux hosts](REFERENCE.md#converter-host) the guard can start
+a fresh reader for each file without a separate service or Azure account.
 
 The guard checks and masks the extracted content before shortening it.
 For an eligible **unredacted original**, the owner must separately approve

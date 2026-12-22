@@ -88,6 +88,9 @@ class DetectorTests(unittest.TestCase):
             target = Path(command[command.index("--target") + 1])
             target.mkdir(parents=True)
             (target / "dependency.py").write_bytes(b"dependency")
+            (target / ".lock").touch()
+            (target / "bin").mkdir()
+            (target / "bin" / "tool.exe").write_bytes(b"build host path")
 
         with tempfile.TemporaryDirectory() as temp, patch("deploy.package.subprocess.run", install), \
                 patch.object(horizon, "verified", return_value=b"fixture"):
@@ -97,6 +100,8 @@ class DetectorTests(unittest.TestCase):
                     build(root / "app.zip", "unused", **options)
                     with zipfile.ZipFile(root / "app.zip") as archive:
                         self.assertEqual(archive.read(".python_packages/lib/site-packages/dependency.py"), b"dependency")
+                        self.assertNotIn(".python_packages/lib/site-packages/bin/tool.exe", archive.namelist())
+                        self.assertNotIn(".python_packages/lib/site-packages/.lock", archive.namelist())
                         self.assertIn("guard/__init__.py", archive.namelist())
                         if "horizon" in options:
                             for name in horizon.ASSETS:
