@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
-from .approval import Approvals, Unavailable, digest
+from .approval import Approvals, Unavailable, digest, guard_keys
 from .detector import detector_mode
 from .documents import MAX_FILE
 from .imap import ImapBackend
@@ -33,11 +33,14 @@ def describe(policy):
     messages = int(os.getenv("MAIL_EXCEPTION_MAX_RESULTS", "10")) if active else 10
     if not 1 <= days <= 366 or not 1 <= messages <= 100:
         raise ValueError("Invalid exception limits")
+    originals = policy.originals and policy.access == "read"
+    if active or originals:
+        guard_keys()  # Fail closed without the guard's own trust anchors.
     return dict(access=policy.access, max_age_days=policy.max_age_days, max_results=policy.max_results,
                 max_chars=policy.max_chars, max_mb=policy.max_mb,
                 attachments=False,  # legacy bulk download is permanently disabled
                 attachment_previews=policy.attachments and policy.access == "read",
-                attachment_originals=policy.originals and policy.access == "read",
+                attachment_originals=originals,
                 attachment_max_bytes=min(MAX_FILE, policy.max_mb * 1024 * 1024),
                 daily={k: int(os.environ["MAIL_DAILY_" + k.upper()]) for k in FIELDS
                        if "MAIL_DAILY_" + k.upper() in os.environ},
@@ -168,7 +171,7 @@ def handle(service, operation, args, caller, local_id):
         raise PolicyError("Original files are disabled. Check policy.")
     if not attachment and not describe(service.policy)["exceptions"]["enabled"]:
         raise PolicyError("Historical access is not available. Check policy.")
-    approvals = Approvals.configured(azure=caller is not None)
+    approvals = Approvals.configured(azure=caller is not None, keys=guard_keys())
     if not caller and not local_id:
         raise Unavailable()
     principal = ["local", local_id] if caller is None else ["aad", caller.lower()]

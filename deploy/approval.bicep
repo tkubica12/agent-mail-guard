@@ -19,6 +19,8 @@ param sessionKey string
 param bootstrapSha256 string = ''
 param credentialId string = ''
 param publicKey string = ''
+@description('Pinned Ed25519 public key of the guard, unpadded base64url. Required outside enrollment.')
+param issuerPublicKey string = ''
 
 resource guardStorage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: guardStorageName
@@ -84,6 +86,7 @@ resource owner 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'APPROVAL_BOOTSTRAP_SHA256', value: bootstrapSha256 }
         { name: 'APPROVAL_CREDENTIAL_ID', value: credentialId }
         { name: 'APPROVAL_PUBLIC_KEY', value: publicKey }
+        { name: 'APPROVAL_ISSUER_PUBLIC_KEY', value: issuerPublicKey }
       ]
     }
   }

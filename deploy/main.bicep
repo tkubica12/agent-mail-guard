@@ -34,6 +34,13 @@ param dailyBytes int = 0
 param maxAgeDays int = 0
 @description('Empty disables historical requests. Set only after provisioning the separate HTTPS owner site and store.')
 param approvalOrigin string = ''
+@description('Owner passkey credential ID (base64url), pinned on the guard. Required to enable either approval feature.')
+param approvalCredentialId string = ''
+@description('Owner passkey COSE public key (base64url), pinned on the guard. Required to enable either approval feature.')
+param approvalPublicKey string = ''
+@secure()
+@description('Dedicated Ed25519 private key for issuing requests. Unpadded base64url of 32 raw bytes. Guard only.')
+param approvalIssuerPrivateKey string = ''
 @description('Set false to use the owner site only for individual files.')
 param historicalAccess bool = true
 @minValue(1)
@@ -123,6 +130,9 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         empty(approvalOrigin) ? [] : [
           { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
           { name: 'MAIL_APPROVAL_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-approvals' }
+          { name: 'MAIL_APPROVAL_CREDENTIAL_ID', value: approvalCredentialId }
+          { name: 'MAIL_APPROVAL_PUBLIC_KEY', value: approvalPublicKey }
+          { name: 'MAIL_APPROVAL_ISSUER_PRIVATE_KEY', value: approvalIssuerPrivateKey }
         ],
         !historicalAccess || empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }

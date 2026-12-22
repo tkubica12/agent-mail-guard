@@ -7,7 +7,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from guard.approval import Approvals, Unavailable
+from authenticator import ISSUER, OWNER, encode
+from guard.approval import Approvals, Unavailable, issuer_key
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import BODY, ImapBackend
@@ -31,7 +32,18 @@ def fixture():
 
 def settings(folder):
     return dict(MAIL_APPROVAL_DB=str(Path(folder) / "approval.sqlite"), MAIL_APPROVAL_ORIGIN=ORIGIN,
-                MAIL_MAILBOX_ID="sample", MAIL_BACKEND="imap", MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true")
+                MAIL_MAILBOX_ID="sample", MAIL_BACKEND="imap", MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true",
+                MAIL_APPROVAL_ISSUER_PRIVATE_KEY=encode(ISSUER.private_bytes_raw()),
+                APPROVAL_ISSUER_PUBLIC_KEY=encode(ISSUER.public_key().public_bytes_raw()),
+                **OWNER.guard_settings())
+
+
+def owner_decides(user_code, allow=True, *, azure=False, key=OWNER):
+    """The owner site's role: review the code, then deny or store a signed approval."""
+    state = Approvals.configured(azure=azure, issuer=issuer_key(private=False))
+    review = state.review(user_code, "owner")
+    state.decide("owner", review["challenge"], allow, key.assertion(review["challenge"]) if allow else None)
+    return review
 
 
 class Historical(unittest.TestCase):
@@ -52,9 +64,7 @@ class Historical(unittest.TestCase):
         return item
 
     def decide(self, item, allow=True, azure=False):
-        state = Approvals.configured(azure=azure)
-        review = state.review(item["user_code"], "owner")
-        state.decide("owner", review["challenge"], allow)
+        owner_decides(item["user_code"], allow, azure=azure)
         return dict(request_id=item["request_id"])
 
     def test_no_implicit_request_or_broader_rights(self):
@@ -95,7 +105,7 @@ class Historical(unittest.TestCase):
         key = dict(request_id=item["request_id"])
         self.assertEqual(post("exception_status", **key), (200, {"status": "pending"}))
         self.assertEqual(post("exception_status", **key)[0], 429)
-        state = Approvals.configured(azure=False)
+        state = Approvals.configured(azure=False, issuer=issuer_key(private=False))
         for _ in range(5):
             self.assertRaises(Unavailable, state.review, "00000000", "owner")
         self.assertRaises(Unavailable, state.review, item["user_code"], "owner")
@@ -108,10 +118,11 @@ class Historical(unittest.TestCase):
     def test_expiry_before_decision_before_claim_and_after_read(self):
         with patch("time.time", return_value=1800000000) as clock:
             item = self.prepare()
-            state = Approvals.configured(azure=False)
+            state = Approvals.configured(azure=False, issuer=issuer_key(private=False))
             review = state.review(item["user_code"], "owner")
             clock.return_value += 300
-            self.assertRaises(Unavailable, state.decide, "owner", review["challenge"], True)
+            self.assertRaises(Unavailable, state.decide, "owner", review["challenge"], True,
+                              OWNER.assertion(review["challenge"]))
             key = self.decide(self.prepare())
             clock.return_value += 300
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))

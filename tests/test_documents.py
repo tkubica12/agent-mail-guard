@@ -19,13 +19,12 @@ from unittest.mock import Mock, patch
 from waitress import create_server
 
 from converter import extract, serve
-from guard.approval import Approvals
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import ImapBackend, _encode_id
 from guard.model import Attachment, Message, NotFound
 from guard.service import Guard, Policy
-from test_exceptions import REQUEST, post, settings
+from test_exceptions import REQUEST, owner_decides, post, settings
 from test_policy import Fake, PAN, RC
 from test_providers import Mailbox
 
@@ -310,10 +309,8 @@ class Original(unittest.TestCase):
     def approve(self):
         status, request = self.prepare()
         self.assertEqual(status, 200)
-        approvals = Approvals.configured(azure=False)
-        review = approvals.review(request["user_code"], "owner")
+        review = owner_decides(request["user_code"])
         self.assertEqual(review["scope"]["size"], len(CSV))
-        approvals.decide("owner", review["challenge"], True)
         return dict(request_id=request["request_id"])
 
     def test_just_once_including_concurrent_replicas(self):
@@ -336,9 +333,7 @@ class Original(unittest.TestCase):
         self.assertEqual(post("exception_status", **key)[0], 404)
         self.assertEqual(post("attachment_status", **key)[1]["status"], "completed")
         request = post("prepare_exception", **REQUEST)[1]
-        approvals = Approvals.configured(azure=False)
-        review = approvals.review(request["user_code"], "owner")
-        approvals.decide("owner", review["challenge"], True)
+        owner_decides(request["user_code"])
         key = dict(request_id=request["request_id"])
         self.assertEqual(post("attachment_status", **key)[0], 404)
         self.assertEqual(post("exception_status", **key)[1]["status"], "completed")

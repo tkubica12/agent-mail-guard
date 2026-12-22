@@ -268,8 +268,11 @@ create the mailbox, app registration, gateway, consent, vault or source grants.
    require `converterUrl` and `converterResource` for a separately provisioned
    [converter gateway](#converter-host). Originals also require `approvalOrigin`.
    Set `historicalAccess=false` for file approvals without historical access.
-   Pass no credentials. Record
-   `guardPrincipalId`, `guardUrl` and `guardStorageName`.
+   For either approval feature, pin the owner's passkey with `approvalCredentialId`
+   and `approvalPublicKey` and supply the guard's separate signing key through
+   the secure `approvalIssuerPrivateKey` parameter ([setup](#owner-site-setup)).
+   Do not pass mailbox credentials. Record `guardPrincipalId`, `guardUrl` and
+   `guardStorageName`.
 2. Grant only the guard's system-assigned identity access to the source:
    **IMAP** uses a dedicated Key Vault URI as `endpoint` (`KEY_VAULT_URI`).
    Grant Key Vault Secrets User on `imap-user` and `imap-password` only
@@ -340,7 +343,8 @@ for strict limit errors.
 **Errors:** `400` invalid input, `401`/`403` unauthorized, `404` unavailable
 ID or route, `409` stale sync window or active request, `413` request size,
 `422` policy limit, `429` quota or rate limit, `502` provider, configuration
-or processing failure, `503` unavailable policy, quota or incomplete sync.
+or processing failure, `503` unavailable policy, quota, approval verification
+or incomplete sync.
 Provider errors are not returned to the caller.
 
 ## MCP
@@ -492,9 +496,12 @@ age window changes. Sender, folder, masking, detection and quotas still apply.
 There are no downloads, new tokens or changes to normal permissions.
 
 Do not enable this if the agent can operate the owner's device, access the
-Google session or passkey, modify either deployment or write the decision
-store. Keep enrollment, passkey sync and recovery outside the agent's reach.
+Google session or passkey, or modify either deployment (code, settings or
+package). Keep enrollment, passkey sync and recovery outside the agent's reach.
 Use a trusted device and a bookmarked approval site, not an unsolicited link.
+The guard itself verifies each approval; see
+[decision verification](#decision-verification) for what writing the decision
+store can and cannot do.
 
 ### Request and review
 
@@ -521,7 +528,7 @@ Use a trusted device and a bookmarked approval site, not an unsolicited link.
    checks the mailbox, operation, last included UTC day, filter, limits and
    expiry. Each review replaces the previous challenge. Approval requires
    fresh WebAuthn user verification even when signed in. The code, login,
-   click or polling ID alone cannot grant access.
+   click, polling ID or a stored status alone cannot grant access.
 5. As the original caller, poll `/api/exception_status` with `{"request_id":"…"}`
    at most once every five seconds. Wait only while `pending`. Stop on
    `denied`, `expired`, `consumed`, `completed` or `404`. A `429` can mean
@@ -537,6 +544,66 @@ UID ordering and post-filtering can reduce results. Gmail uses epoch bounds;
 IMAP pads its date search by a day on each side and checks UTC before loading
 bodies. Both recheck receipt times and decoded subjects.
 
+### Decision verification
+
+The decision store coordinates requests; it does not authorize them. This
+applies to historical searches and [individual originals](#attachments).
+
+- **At issue:** the guard signs a versioned SHA-256 digest of the approval
+  origin, mailbox, request ID, authenticated caller binding, scope hash,
+  original five-minute deadline and review code with a dedicated Ed25519 key
+  (`cryptography`). Duplicate requests reuse the verified issuance without
+  extending its lifetime. The site checks this signature before displaying
+  the operation and again before recording a decision.
+- **At approval:** the WebAuthn challenge binds that same request digest to
+  a fresh review nonce. The site verifies the passkey and stores only the
+  assertion's `id`, `rawId`, `type`, `clientDataJSON`, `authenticatorData`
+  and `signature` with the decision.
+- **At collection:** inside the conditional update the guard checks the
+  authenticated caller and operation, independently verifies its issuance
+  using its own key, origin and mailbox, then reconstructs the challenge
+  and checks the assertion with `webauthn` (py_webauthn)
+  against `MAIL_APPROVAL_CREDENTIAL_ID` and `MAIL_APPROVAL_PUBLIC_KEY` from its
+  **own** settings: `webauthn.get` type, challenge, origin, RP ID hash, user
+  presence, user verification, signature and credential ID. The usual scope,
+  policy and file-digest checks follow.
+- **Outcomes:** invalid issuance prevents review. A matching `approved`
+  record without both valid signatures becomes `denied`; it releases nothing.
+  Missing required guard keys or verification libraries cause `503` on
+  `/api/policy` and enabled approval routes. An unexpected verification error
+  returns `502` without committing a claim or releasing data.
+
+**What this protects:** a principal that can only read or write the decision
+records (for example a storage data role) cannot produce an accepted approval.
+Altering the scope, caller, mailbox or expiry **even before the owner signs**,
+or copying a signature to another request or operation, invalidates the proof.
+The guard checks the passkey, not a Google token; the owner site enforces
+Google sign-in.
+
+**What it does not protect:**
+
+- **Rollback.** Conditional updates allow one claim across replicas, not
+  protection against a writer restoring an earlier signed record. The same
+  caller could repeat the same operation until the original deadline. A
+  historical query runs again, so its results need not be identical. There
+  is no independent spent-request ledger or authenticator counter.
+- **Availability and privacy.** Writers can disrupt requests or reset rate
+  counters in the decision store. Readers see the scope metadata described
+  under **Store** below.
+- **Deployment packages.** Writing a Function App's deployment package
+  (`releases` container), code or settings is full control of that app, not
+  a decision-store write. In [main.bicep](deploy/main.bicep) the
+  `mail-guard-approvals` container is in the guard's storage account next to
+  its `releases` package. Grant decision access only on that container, as the
+  owner site template does. A blob write role (such as Storage Blob Data
+  Contributor or Owner) on the account, resource group or subscription also
+  controls guard code.
+- **Control plane.** Owner, Contributor or similar rights on the guard or
+  owner site can change code, settings or the pinned key. The passkey signs
+  an opaque hash and the authenticator does not show the operation, so a
+  modified owner site could display one request while obtaining a signature
+  for another. Protect both apps' control plane and packages like the guard.
+
 ### Owner site setup
 
 Use one site and one private decision store per mailbox. Set accurate clocks.
@@ -549,12 +616,26 @@ Use one site and one private decision store per mailbox. Set accurate clocks.
 - **Store:** only guard and owner services may access it. SQLite uses immediate
   transactions; Blob uses exclusive creation and ETags. The latest record holds
   rate counters, hashed caller binding, ID, deadline and active code, filter,
-  scope and review state. A file scope includes sanitized message metadata,
-  message and file IDs, filename, type, position, size and hashes, not bodies,
-  file bytes, OAuth tokens or private keys.
+  scope, guard signature, review nonce, state and the owner's signed assertion.
+  A file scope includes sanitized message metadata, message and file IDs, filename, type,
+  position, size and hashes, not bodies, file bytes, OAuth tokens or private keys.
   Expired data may persist until the next successful update. Restrict backups;
-  never roll back live state. Azure binds to the caller's Entra principal;
-  local bearer rotation invalidates outstanding requests.
+  never roll back live state ([why](#decision-verification)). Azure binds to the
+  caller's Entra principal; local bearer rotation invalidates outstanding requests.
+- **Guard trust anchor:** set `MAIL_APPROVAL_CREDENTIAL_ID` and
+  `MAIL_APPROVAL_PUBLIC_KEY` on the guard to the same enrolled passkey as the
+  owner site, through the guard's own configuration channel. Required whenever
+  `MAIL_EXCEPTIONS` or `MAIL_ATTACHMENT_ORIGINALS` is enabled.
+- **Request signing:** provision a separate Ed25519 key pair per mailbox
+  outside the decision store. For example, in a trusted provisioning process
+  use `cryptography`'s `Ed25519PrivateKey.generate()`. Encode each 32-byte
+  value as unpadded base64url: `key.private_bytes_raw()` goes **only** to
+  `MAIL_APPROVAL_ISSUER_PRIVATE_KEY` on all guard replicas, and
+  `key.public_key().public_bytes_raw()` goes to `APPROVAL_ISSUER_PUBLIC_KEY`
+  on the site. Pin this public key independently of the decision store.
+  Do not log the private key or reuse a passkey, agent token or session key.
+  The site requires the issuer pin outside enrollment. A mismatched pair
+  prevents review. Drain active approvals before rotating either key.
 - **Owner site:** configure a Google web OAuth client with the exact redirect
   URI `https://owner.example.org/callback` using your origin. Set `GOOGLE_CLIENT_ID`,
   `GOOGLE_CLIENT_SECRET`, `GOOGLE_OWNER_SUB` (independently verified subject,
@@ -572,9 +653,13 @@ pinned credentials. Deliver the secret independently to the owner. In a
 restricted setup window, sign in and register a passkey on the final hostname
 with user verification. Use a browser supporting WebAuthn JSON parsers and
 `toJSON`. Verify and install the displayed `APPROVAL_CREDENTIAL_ID` and
-`APPROVAL_PUBLIC_KEY` (base64url ID and COSE key) out of band. Remove the
+`APPROVAL_PUBLIC_KEY` (base64url ID and COSE key) out of band, and the same
+values as the guard's `MAIL_APPROVAL_CREDENTIAL_ID` and
+`MAIL_APPROVAL_PUBLIC_KEY`. The site only displays credential IDs up to the
+WebAuthn maximum of 1,023 bytes, which both services accept. Remove the
 bootstrap hash and rotate the session key. Enrollment mode cannot approve;
-ordinary mode cannot register or replace passkeys. Repeat for recovery.
+ordinary mode cannot register or replace passkeys. Repeat for recovery;
+approvals signed by a replaced key are denied.
 
 **Local:** install `requirements-approval.txt` separately. No mail secrets,
 agent token or quota database. Use a TLS reverse proxy on the same trusted
@@ -588,8 +673,9 @@ waitress-serve --listen=127.0.0.1:8092 --url-scheme=https --call approval_site:c
 Deploy [approval.bicep](deploy/approval.bicep) in the same resource group with
 a distinct `ownerName`, `guardStorageName` from the guard, `mailboxId` matching
 its name, `approvalOrigin`, `googleClientId`, `googleClientSecret`,
-`googleOwnerSub`, `sessionKey` and either `bootstrapSha256` or `credentialId`
-plus `publicKey`. Use a secure deployment channel, not source or shell history.
+`googleOwnerSub`, `sessionKey` and either `bootstrapSha256` or `credentialId`,
+`publicKey` and `issuerPublicKey`. Use a secure deployment channel, not source
+or shell history.
 Check `ownerUrl` and the redirect before enrollment. The site handles OIDC
 itself. It gets separate host storage and access only to the guard's private
 `mail-guard-approvals` container, not to mail, vault or quotas. Never deploy
@@ -603,17 +689,26 @@ az functionapp deployment source config-zip --resource-group "$GROUP" \
 ```
 
 **Enable last:** verify HTTPS, login, denial, user verification and expiry with
-a test owner and synthetic mail. After pinning, enable only the desired
+a test owner and synthetic mail. After pinning on both services, enable only the desired
 operations: `MAIL_ATTACHMENT_ORIGINALS=true` for individual files or
-`MAIL_EXCEPTIONS=true` for history. In Bicep, set `approvalOrigin` and
+`MAIL_EXCEPTIONS=true` for history. In Bicep, set `approvalOrigin`,
+`approvalCredentialId`, `approvalPublicKey` and the secure parameter
+`approvalIssuerPrivateKey` on the guard and
 explicitly select `attachmentOriginals` and `historicalAccess`. History
 also requires a positive `maxAgeDays`. `MAIL_EXCEPTION_MAX_DAYS` defaults
 to 31 (1–366); `MAIL_EXCEPTION_MAX_RESULTS` defaults to 10 (1–100, capped by
 `MAIL_MAX_RESULTS`). Bicep names: `exceptionMaxDays`, `exceptionMaxResults`.
 Each body is capped at the smaller of 20,000 and `MAIL_MAX_CHARS`. To disable,
 unset the corresponding switches or clear `approvalOrigin` for both in Bicep.
-Wait for active requests
-to expire before re-enabling.
+Wait for active requests to expire before re-enabling.
+
+**Upgrading from v0.1.0:** disable both approval features, stop old replicas
+and wait five minutes. Deploy both packages, configure request signing and
+pin the same enrolled passkey on both services, then re-enable. No HTTP or
+MCP client changes are required. Legacy decisions without both proofs cannot
+be collected. With a feature enabled and a missing guard key, the guard's
+policy and approval routes return `503`, so the bundled MCP adapter fails
+to start until the key is pinned or the features are disabled.
 
 ## Development
 

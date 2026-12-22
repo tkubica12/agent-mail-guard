@@ -23,28 +23,29 @@ from webauthn.helpers.structs import (
 )
 from werkzeug.exceptions import HTTPException
 
-from guard.approval import Approvals, Unavailable, digest, timestamp
+from guard.approval import Approvals, Unavailable, digest, issuer_key, passkey, timestamp
 from .oidc import Google
 
 UV = UserVerificationRequirement.REQUIRED
 
 
 def create_app():
-    approvals = Approvals.configured(azure=bool(os.getenv("MAIL_APPROVAL_BLOB_URL")))
+    bootstrap = os.getenv("APPROVAL_BOOTSTRAP_SHA256")
+    approvals = Approvals.configured(azure=bool(os.getenv("MAIL_APPROVAL_BLOB_URL")),
+                                     issuer=None if bootstrap else issuer_key(private=False))
     origin = approvals.origin
     rp = urlsplit(origin).hostname
     google = Google(origin, os.environ["GOOGLE_CLIENT_ID"], os.environ["GOOGLE_CLIENT_SECRET"],
                     os.environ["GOOGLE_OWNER_SUB"])
     secret = os.environ["APPROVAL_SESSION_KEY"]
-    bootstrap = os.getenv("APPROVAL_BOOTSTRAP_SHA256")
     cred = os.getenv("APPROVAL_CREDENTIAL_ID")
     public = os.getenv("APPROVAL_PUBLIC_KEY")
     if len(secret) < 32 or (bootstrap and (cred or public or not re.fullmatch("[0-9a-f]{64}", bootstrap))):
         raise ValueError("Invalid session or enrollment configuration")
     if not bootstrap:
-        if not cred or not public or not all(re.fullmatch("[A-Za-z0-9_-]+", s) for s in (cred, public)):
+        if not cred or not public:
             raise ValueError("Configure a pinned passkey or an isolated enrollment")
-        key_id, public_key = base64url_to_bytes(cred), base64url_to_bytes(public)
+        key_id, public_key = passkey(cred, public)
     identity = digest([origin, approvals.mailbox, google.subject, google.client, cred, public, bootstrap])
     app = Flask(__name__, static_folder=None)
     app.config.update(SECRET_KEY=secret, SESSION_COOKIE_NAME="__Host-approval", SESSION_COOKIE_SECURE=True,
@@ -151,8 +152,13 @@ def create_app():
             result = verify_registration_response(
                 credential=request.form["credential"], expected_challenge=base64url_to_bytes(challenge),
                 expected_origin=origin, expected_rp_id=rp, require_user_verification=True)
-            return page("keys", credential=bytes_to_base64url(result.credential_id),
-                        public_key=bytes_to_base64url(result.credential_public_key))
+            credential = bytes_to_base64url(result.credential_id)
+            public_key = bytes_to_base64url(result.credential_public_key)
+            try:
+                passkey(credential, public_key)  # Display only what both services accept when pinned.
+            except ValueError:
+                raise Unavailable() from None
+            return page("keys", credential=credential, public_key=public_key)
 
         return app
 
@@ -179,18 +185,22 @@ def create_app():
     def approve():
         challenge = request.form["challenge"]
         try:
+            raw = json.loads(request.form.get("credential", ""))
             assertion = verify_authentication_response(
-                credential=request.form.get("credential", ""), expected_challenge=base64url_to_bytes(challenge),
+                credential=raw, expected_challenge=base64url_to_bytes(challenge),
                 expected_rp_id=rp, expected_origin=origin, credential_public_key=public_key,
                 credential_current_sign_count=0, require_user_verification=True)
             if not hmac.compare_digest(assertion.credential_id, key_id):
                 raise Unavailable()
-        except (WebAuthnException, Unavailable, ValueError):
+            # The guard verifies these fields again with its own pinned key.
+            signed = dict(id=raw["id"], rawId=raw["rawId"], type=raw["type"],
+                          response={k: raw["response"][k] for k in ("clientDataJSON", "authenticatorData", "signature")})
+        except (WebAuthnException, Unavailable, ValueError, KeyError, TypeError):
             approvals.decide(session["sid"], challenge, False)
             raise Unavailable() from None
         # The durable compare-and-set also checks the exact challenge issued
         # for this session and this review, even if another tab has intervened.
-        approvals.decide(session["sid"], challenge, True)
+        approvals.decide(session["sid"], challenge, True, signed)
         return page("approved")
 
     return app
