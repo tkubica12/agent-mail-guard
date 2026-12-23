@@ -116,6 +116,12 @@ hotel reservation. With [historical access](REFERENCE.md#historical-access)
 enabled, you can approve **one search and read** without changing that limit.
 This feature is off by default.
 
+**Set up once, before requesting mail.** Open the [owner site](REFERENCE.md#owner-site-setup)
+on a device the agent cannot control. Sign in with the designated Google
+account, create a passkey in the device dialog and let Google confirm it.
+Wait for the guard to verify and save it. No request, code or mail access is
+needed, and setup does not enable either kind of exception.
+
 1. **Request.** Hitting the age limit never creates a request or sends a
    notification. On your explicit instruction, the agent makes a separate
    request: up to three messages received **May 1–31, 2023 (UTC)** whose
@@ -123,9 +129,7 @@ This feature is off by default.
 2. **Review.** The guard returns an eight-character code and a fixed site
    address. The request expires in **five minutes**. On a trusted device
    outside the agent's control, open the bookmarked approval site, sign in
-   with the designated owner's Google account and enter the code. The first
-   time, the site has the device create a passkey and Google confirm it;
-   there is nothing to copy or configure. Check the
+   with the designated owner's Google account and enter the code. Check the
    mailbox, dates, subject filter, message and character limits, and expiry.
    The site checks the guard's signature before showing the request.
 3. **Decide.** Deny the request or approve it once. Each approval requires

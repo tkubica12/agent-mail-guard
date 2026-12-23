@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from .approval import Approvals, Unavailable, digest
 from .detector import detector_mode
 from .documents import MAX_FILE, native_version
-from .enrollment import Trust, settings
+from .enrollment import Trust
 from .imap import ImapBackend
 from .model import UserError
 from .quota import FIELDS
@@ -28,15 +28,15 @@ def enabled():
     return os.getenv("MAIL_EXCEPTIONS") == "true"
 
 
-def describe(policy):
+def describe(policy, *, azure=None):
     active = enabled() and policy.max_age_days > 0 and policy.access == "read"
     days = int(os.getenv("MAIL_EXCEPTION_MAX_DAYS", "31")) if active else 31
     messages = int(os.getenv("MAIL_EXCEPTION_MAX_RESULTS", "10")) if active else 10
     if not 1 <= days <= 366 or not 1 <= messages <= 100:
         raise ValueError("Invalid exception limits")
     originals = policy.originals and policy.access == "read"
-    if active or originals:
-        settings(guard=True)  # Fail closed without the owner allowlist and the guard's own trust store.
+    if azure is not None and (active or originals):
+        Trust.configured(Approvals.configured(azure=azure), azure=azure)
     return dict(access=policy.access, max_age_days=policy.max_age_days, max_results=policy.max_results,
                 max_chars=policy.max_chars, max_mb=policy.max_mb,
                 attachments=False,  # inventory only; never file bytes

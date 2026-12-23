@@ -3,7 +3,7 @@
 @maxLength(40)
 param name string
 param location string = resourceGroup().location
-@description('Client ID of the single-tenant API registration, configured to accept v2 tokens.')
+@description('Bare client ID GUID of the single-tenant API registration. Require v2 access tokens with this audience.')
 param apiClientId string
 @description('Application/client ID of the calling workload.')
 param callerClientId string
@@ -40,8 +40,12 @@ param approvalOrigin string = ''
 param approvalGoogleClientId string = ''
 @description('The only Google account that can enroll the owner passkey. Required with approvalOrigin.')
 param approvalOwnerEmail string = ''
-@description('Set false to use the owner site only for individual files.')
-param historicalAccess bool = true
+@description('Object ID of the separate owner site managed identity. Never a mail caller.')
+param approvalSiteObjectId string = ''
+@description('Client ID of the separate owner site managed identity.')
+param approvalSiteClientId string = ''
+@description('Leave off during enrollment. Requires approvalOrigin and a nonzero maxAgeDays.')
+param historicalAccess bool = false
 @minValue(1)
 @maxValue(366)
 param exceptionMaxDays int = 31
@@ -95,6 +99,8 @@ var providerSettings = backend == 'gmail' ? [
   { name: 'IMAP_PASSWORD_SECRET', value: 'imap-password' }
 ]
 
+var enrollment = !empty(approvalOrigin) && !empty(approvalSiteClientId) && !empty(approvalSiteObjectId)
+
 resource app 'Microsoft.Web/sites@2024-04-01' = {
   name: name
   location: location
@@ -141,6 +147,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
           { name: 'MAIL_APPROVAL_TRUST_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-trust' }
           { name: 'MAIL_APPROVAL_GOOGLE_CLIENT_ID', value: approvalGoogleClientId }
           { name: 'MAIL_APPROVAL_OWNER_EMAIL', value: approvalOwnerEmail }
+          { name: 'MAIL_APPROVAL_SITE_OBJECT_ID', value: approvalSiteObjectId }
         ],
         !historicalAccess || empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }
@@ -186,8 +193,8 @@ resource auth 'Microsoft.Web/sites/config@2024-04-01' = {
         validation: {
           allowedAudiences: [apiClientId]
           defaultAuthorizationPolicy: {
-            allowedApplications: [callerClientId]
-            allowedPrincipals: { identities: [callerObjectId] }
+            allowedApplications: enrollment ? [callerClientId, approvalSiteClientId] : [callerClientId]
+            allowedPrincipals: { identities: enrollment ? [callerObjectId, approvalSiteObjectId] : [callerObjectId] }
           }
         }
       }

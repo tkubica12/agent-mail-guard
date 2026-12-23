@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from webauthn.helpers import bytes_to_base64url as encode
 
-from guard.enrollment import GOOGLE_KEYS, nonce
+from guard.enrollment import GOOGLE_KEYS, login_nonce, nonce
 
 
 def sha(data):
@@ -74,15 +74,18 @@ class GoogleIssuer:
         return io.BytesIO(json.dumps(self.jwks()).encode())
 
 
-def enrollment(key, issuer, *, origin="https://owner.example.org", mailbox="sample", google=None, ceremony=None,
-               **claims):
-    """What the owner site stores after a passkey registration that Google confirmed."""
+def login(*, origin="https://owner.example.org", mailbox="sample", **claims):
     challenge = encode(secrets.token_bytes(32))
+    return dict(challenge=challenge, id_token=GOOGLE.token(login_nonce(origin, mailbox, challenge), **claims))
+
+
+def enrollment(key, issuer, challenge, *, origin="https://owner.example.org", mailbox="sample", google=None,
+               ceremony=None, **claims):
+    """What the site sends directly to the guard to confirm a registration."""
     credential_id, public_key = encode(key.raw_id), encode(key.cose)
     token = (google or GOOGLE).token(nonce(origin, mailbox, issuer, credential_id, public_key, challenge), **claims)
     registration = json.loads(key.response(challenge, enroll=True, **(ceremony or {})))
-    return dict(issuer=issuer, challenge=challenge, registration=registration, credential_id=credential_id,
-                public_key=public_key, created=int(time.time()), id_token=token)
+    return dict(challenge=challenge, registration=registration, id_token=token)
 
 
 OWNER = TestKey()

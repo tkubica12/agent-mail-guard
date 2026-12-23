@@ -28,15 +28,17 @@ from mcp.client.stdio import stdio_client
 from waitress import create_server
 from webauthn.helpers import bytes_to_base64url as encode
 
+import function_app
 import local_server
 from approval_site import create_app
-from authenticator import GOOGLE, GoogleIssuer, TestKey, enrollment, sha
+from authenticator import GOOGLE, GoogleIssuer, TestKey, sha
 from guard.approval import Approvals, digest
-from guard.enrollment import nonce
+from guard.enrollment import GOOGLE_KEYS, Trust, enrollment_response, local_site_token, nonce
 from guard.model import Attachment, Message
 from guard.service import Guard, Policy
 from test_documents import CSV, parsed
 from test_exceptions import ORIGIN, REQUEST, fixture, google, post, settings
+from test_quota import Blob
 
 AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 
@@ -45,8 +47,8 @@ def options(response):
     return json.loads(html.unescape(re.search("data-options='([^']+)'", response.text)[1]))
 
 
-def mirror():
-    """What the guard publishes to the shared decision store for the owner site."""
+def draft():
+    """Untrusted public registration waiting for the second callback."""
     state = Approvals.configured(azure=False)
     return state, state.store.read(state.owner_key) or {}
 
@@ -68,7 +70,6 @@ class Site(unittest.TestCase):
         query = parse_qs(url.query)
         self.assertEqual(f"{url.scheme}://{url.netloc}{url.path}", AUTHORIZE)
         self.assertEqual(query["scope"], ["openid email"])
-        self.assertEqual(query["login_hint"], [GOOGLE.email])
         self.assertEqual(query["redirect_uri"], [ORIGIN + "/callback"])
         self.assertEqual(query["code_challenge_method"], ["S256"])
         self.assertNotIn(self.env["GOOGLE_CLIENT_SECRET"], location)
@@ -93,6 +94,8 @@ class Site(unittest.TestCase):
     def login(self, **claims):
         start = self.get("/login")
         self.assertEqual(start.status_code, 302)
+        self.assertNotIn("login_hint", parse_qs(urlsplit(start.location).query))
+        self.assertNotIn(GOOGLE.email, str(parse_qs(urlsplit(start.location).query)))
         self.assertNotIn("prompt", parse_qs(urlsplit(start.location).query))
         result = self.authorize(start.location, **claims)
         if result.status_code == 303:
@@ -105,6 +108,7 @@ class Site(unittest.TestCase):
         start = self.form("/register", credential=key.response(challenge, enroll=True))
         self.assertEqual(start.status_code, 303)
         self.assertEqual(parse_qs(urlsplit(start.location).query)["prompt"], ["none"])
+        self.assertEqual(parse_qs(urlsplit(start.location).query)["login_hint"], [GOOGLE.email])
         self.assertEqual(self.authorize(start.location).status_code, 303)
         page = self.get("/")
         self.assertIn('class="notice"', page.text)
@@ -121,15 +125,39 @@ class Owner(Site):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.key = TestKey()
-        env = dict(settings(self.tmp), GOOGLE_CLIENT_SECRET=secrets.token_urlsafe())
+        env = dict(settings(self.tmp), GOOGLE_CLIENT_SECRET=secrets.token_urlsafe(),
+                   MAIL_APPROVAL_SITE_TOKEN_FILE=str(Path(self.tmp) / "site-token"),
+                   MAIL_APPROVAL_GUARD_URL="http://127.0.0.1:8080")
         if "SYSTEMROOT" in os.environ:
             env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         self.env = self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.site_token = local_site_token(create=True)
         self.enterContext(google())
         self.app = create_app()
         self.browser = self.app.test_client()
         self.provider = fixture()
-        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(self.provider, Policy.from_env())))
+        self.configured = self.enterContext(patch("guard.http.configured",
+            side_effect=lambda: Guard(self.provider, Policy.from_env())))
+        self.channel = self.enterContext(patch("approval_site.open_request", side_effect=self.guard_request))
+
+    def guard_request(self, req, timeout):
+        self.assertEqual(req.full_url, self.env["MAIL_APPROVAL_GUARD_URL"] + "/api/owner_enrollment")
+        self.assertEqual(req.get_method(), "POST")
+        if "MAIL_APPROVAL_BLOB_URL" in self.env:
+            self.assertEqual(req.get_header("Authorization"), "Bearer site-token")
+            result = function_app.owner_enrollment(func.HttpRequest(
+                method="POST", url=req.full_url, body=req.data, headers={"x-ms-client-principal-id": "site",
+                                                                       "x-ms-client-principal-idp": "aad"}))
+            status, raw = result.status_code, result.get_body()
+        else:
+            self.assertEqual(req.get_header("Authorization"), "Bearer " + self.site_token)
+            status, data = enrollment_response(req.data, azure=False)
+            raw = json.dumps(data).encode()
+        if status != 200:
+            raise HTTPError(req.full_url, status, "Rejected", {}, None)
+        response = io.BytesIO(raw)
+        response.status = status
+        return response
 
     def ready(self):
         if 'action="/register"' in self.get("/").text:
@@ -161,15 +189,16 @@ class Owner(Site):
                         no_verification=dict(email_verified=None), no_email=dict(email=None),
                         nonce=dict(nonce="other"), azp=dict(azp="other"), aud=dict(aud="other"),
                         iss=dict(iss="https://other.example.org"), expired=dict(exp=now - 120),
-                        future=dict(iat=now + 600), signer=dict(google=GoogleIssuer()))
+                        empty_subject=dict(sub=""), future=dict(iat=now + 600), signer=dict(google=GoogleIssuer()))
         for name, claims in rejected.items():
             with self.subTest(name):
                 self.assertEqual(self.login(**claims).status_code, 403)
                 self.assertIn('href="/login"', self.get("/").text)
+        self.channel.assert_not_called()
         self.assertEqual(self.login().status_code, 303)
         page = self.get("/?lang=en")
-        self.assertIn("No request yet", page.text)  # nothing to enroll until the guard has issued a request
-        self.assertNotIn("data-options", page.text)
+        self.assertIn("Create your passkey", page.text)
+        self.assertIn('action="/register"', page.text)
         csp = page.headers["Content-Security-Policy"]
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertIn("form-action 'self' https://accounts.google.com;", csp)
@@ -179,19 +208,22 @@ class Owner(Site):
         self.assertEqual(self.form("/review", csrf="bad").status_code, 403)
         self.assertEqual(self.form("/review", origin="https://other.example.org").status_code, 403)
         self.assertEqual(self.form("/register", credential="{}").status_code, 403)
+        self.assertEqual(self.form("/review", code="ABCD2345").status_code, 403)
         with patch("guard.quota.SQLiteStore.read", side_effect=OSError("private")), \
                 self.assertLogs(level="ERROR") as logs:
-            result = self.form("/review", code="ABCD2345")
+            result = self.login()
         self.assertEqual(result.status_code, 503)
         for sensitive in ("private", self.csrf, "ABCD2345"):
             self.assertNotIn(sensitive, str(logs.output) + result.text)
+        self.login()
         self.assertEqual(self.form("/logout").status_code, 303)
         self.assertEqual(self.form("/review", code="ABCD2345").status_code, 403)
 
     def test_first_sign_in_enrolls_one_passkey(self):
+        self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="false")
         self.login(sub="first-sub")
-        item = post("prepare_exception", **REQUEST)[1]
-        issuer = mirror()[1]["issuer"]
+        trust = Trust.configured(Approvals.configured(azure=False), azure=False)
+        issuer = encode(trust.anchors()[0].public_bytes_raw())
         args = options(self.get("/?lang=en"))
         self.assertEqual(args["authenticatorSelection"],
                          dict(residentKey="required", requireResidentKey=True, userVerification="required"))
@@ -203,7 +235,7 @@ class Owner(Site):
                               (self.key, dict(rp="other.example.org")), (long_id, {})):
             challenge = options(self.get("/"))["challenge"]
             self.assertEqual(self.form("/register", credential=key.response(challenge, enroll=True, **ceremony)).status_code, 403)
-            self.assertIsNone(mirror()[1]["proposal"])
+            self.assertFalse(draft()[1])
 
         challenge = options(self.get("/"))["challenge"]
         created = self.key.response(challenge, enroll=True)
@@ -213,11 +245,9 @@ class Owner(Site):
         self.assertEqual(query["prompt"], ["none"])
         binding = nonce(ORIGIN, "sample", issuer, encode(self.key.raw_id), encode(self.key.cose), challenge)
         self.assertEqual(query["nonce"], [binding])
-        draft = mirror()[1]["proposal"]
-        self.assertEqual((draft["credential_id"], draft["challenge"]), (encode(self.key.raw_id), challenge))
-        self.assertNotIn("id_token", draft)
+        self.assertEqual(draft()[1], json.loads(created))
         self.assertEqual(self.form("/register", credential=created).status_code, 403)  # one registration per challenge
-        self.assertIn('action="/register"', self.get("/").text)  # the draft is not usable yet
+        self.assertIsNone(trust.anchors()[1])
 
         # Without an active Google session the same confirmation continues interactively.
         retry = self.authorize(start.location, error="interaction_required")
@@ -225,26 +255,104 @@ class Owner(Site):
         self.assertEqual(parse_qs(urlsplit(retry.location).query)["nonce"], [binding])
         self.assertNotIn("prompt", parse_qs(urlsplit(retry.location).query))
         self.assertEqual(self.authorize(retry.location, sub="other-sub").status_code, 403)
-        self.assertNotIn("id_token", mirror()[1]["proposal"])
+        self.assertNotIn("id_token", draft()[1])
+        self.assertIsNone(trust.anchors()[1])
 
+        self.login(sub="first-sub")
         challenge = options(self.get("/"))["challenge"]
         start = self.form("/register", credential=self.key.response(challenge, enroll=True))
         self.assertEqual(self.authorize(start.location, sub="first-sub").status_code, 303)
-        self.assertIn("Passkey saved", self.get("/").text)
-        self.assertIn("id_token", mirror()[1]["proposal"])
-        self.assertIsNone(mirror()[1]["passkey"])
-
-        # The site can use the confirmed passkey at once; the guard pins it on the first claim.
-        self.assertEqual(self.approve_on_site(item["user_code"], self.key).status_code, 200)
-        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
-        published = mirror()[1]
-        self.assertEqual(published["passkey"], dict(credential_id=encode(self.key.raw_id),
-                                                    public_key=encode(self.key.cose), sub="first-sub"))
-        self.assertIsNone(published["proposal"])
+        self.assertEqual(trust.anchors()[1], (self.key.raw_id, self.key.cose))
+        self.assertIn("Guard verified and saved your passkey", self.get("/").text)
+        state, cleared = draft()
+        self.assertFalse(cleared)
+        self.assertIsNone(state.store.read(state.key))
+        self.configured.assert_not_called()
+        self.assertFalse(self.provider.calls)
+        self.assertNotIn("id_token", str(trust.store.read(trust.key)))
         self.assertNotIn("data-options", self.get("/").text)
         self.assertEqual(self.form("/register", credential=TestKey().response(challenge, enroll=True)).status_code, 403)
         self.assertEqual(self.login(sub="other-sub").status_code, 403)
         self.assertEqual(self.login(sub="first-sub").status_code, 303)
+        self.assertIn('action="/review"', self.get("/").text)
+
+        self.env.update(MAIL_EXCEPTIONS="true", MAIL_MAX_AGE_DAYS="90")
+        item = post("prepare_exception", **REQUEST)[1]
+        self.assertEqual(self.approve_on_site(item["user_code"], self.key).status_code, 200)
+        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
+
+    def test_no_false_confirmation_on_changed_draft_or_lost_response(self):
+        self.login()
+        challenge = options(self.get("/"))["challenge"]
+        start = self.form("/register", credential=self.key.response(challenge, enroll=True))
+        state, _ = draft()
+        state.store.update(state.owner_key, lambda _: TestKey().assertion(challenge, enroll=True), {})
+        self.assertEqual(self.authorize(start.location).status_code, 403)
+        self.assertEqual(self.channel.call_count, 1)
+        self.assertIsNone(Trust.configured(state, azure=False).anchors()[1])
+        self.login()
+        challenge = options(self.get("/"))["challenge"]
+        start = self.form("/register", credential=self.key.response(challenge, enroll=True))
+
+        def lost(req, timeout):
+            self.guard_request(req, timeout)
+            raise TimeoutError("private")
+
+        with patch("approval_site.open_request", side_effect=lost), self.assertLogs(level="ERROR") as logs:
+            result = self.authorize(start.location)
+        self.assertEqual(result.status_code, 503)
+        self.assertNotIn("notice", result.text)
+        self.assertNotIn("private", str(logs.output))
+        self.assertNotIn("id_token", draft()[1])
+        self.assertEqual(self.login().status_code, 303)
+        self.assertIn('action="/review"', self.get("/").text)
+        self.configured.assert_not_called()
+
+    def test_azure_site_enrolls_without_mail_or_quota(self):
+        resource = "00000000-0000-0000-0000-000000000001"
+        self.env.update(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
+                        MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust",
+                        MAIL_APPROVAL_GUARD_URL="https://guard.example.org", MAIL_APPROVAL_GUARD_RESOURCE=resource,
+                        MAIL_APPROVAL_SITE_OBJECT_ID="site", WEBSITE_HOSTNAME="guard.example.org",
+                        ALLOWED_CALLER_OBJECT_IDS="agent", MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false",
+                        MAIL_ATTACHMENT_ORIGINALS="false", MAIL_DAILY_OPERATIONS="1")
+        for name in ("MAIL_APPROVAL_DB", "MAIL_APPROVAL_TRUST_DB", "MAIL_APPROVAL_SITE_TOKEN_FILE"):
+            del self.env[name]
+        remote = Blob()
+        self.browser = create_app().test_client()
+        with patch("guard.quota.managed_identity_token", return_value="synthetic"), \
+                patch("guard.quota.open_request", side_effect=remote), \
+                patch("approval_site.managed_identity_token", return_value="site-token") as mi:
+            self.login()
+            self.enroll(self.key)
+            self.login()
+            self.assertIn('action="/review"', self.get("/").text)
+            self.assertEqual(mi.call_count, 3)
+            mi.assert_called_with(resource)
+            state = Approvals.configured(azure=True)
+            self.assertIsNone(state.store.read(state.key))
+            self.assertEqual(Trust.configured(state, azure=True).anchors()[1], (self.key.raw_id, self.key.cose))
+        self.assertNotIn("id_token", str(remote.data))
+        self.configured.assert_not_called()
+        self.assertFalse(self.provider.calls)
+
+    def test_guard_key_service_failure_and_throttle_never_confirm_enrollment(self):
+        self.login()
+        challenge = options(self.get("/"))["challenge"]
+        start = self.form("/register", credential=self.key.response(challenge, enroll=True))
+        with patch("guard.enrollment.open_request", side_effect=[GOOGLE.serve(
+                Request(GOOGLE_KEYS), 10), OSError("private")]), \
+                self.assertLogs(level="ERROR") as logs:
+            result = self.authorize(start.location)
+        self.assertEqual(result.status_code, 503)
+        self.assertNotIn("private", str(logs.output))
+        self.assertIsNone(Trust.configured(draft()[0], azure=False).anchors()[1])
+        with patch("approval_site.open_request", side_effect=HTTPError("", 429, "Slow down", {}, None)):
+            self.assertEqual(self.login().status_code, 429)
+        self.assertIn('href="/login"', self.get("/").text)
+        self.login()
+        self.enroll(self.key)
+        self.configured.assert_not_called()
 
     def test_each_decision_requires_fresh_owner_verification(self):
         self.login()
@@ -291,7 +399,8 @@ class Owner(Site):
         self.addCleanup(sys.modules.pop, "approval_site.function_app", None)
         sys.modules.pop("approval_site.function_app", None)
         self.assertIsInstance(importlib.import_module("approval_site.function_app").app, func.WsgiFunctionApp)
-        for missing in ("GOOGLE_CLIENT_SECRET", "MAIL_APPROVAL_OWNER_EMAIL", "MAIL_APPROVAL_ORIGIN", "MAIL_MAILBOX_ID"):
+        for missing in ("GOOGLE_CLIENT_SECRET", "MAIL_APPROVAL_OWNER_EMAIL", "MAIL_APPROVAL_ORIGIN", "MAIL_MAILBOX_ID",
+                        "MAIL_APPROVAL_GUARD_URL"):
             with self.subTest(missing), patch.dict(os.environ), self.assertLogs(level="ERROR") as logs:
                 del os.environ[missing]
                 sys.modules.pop("approval_site.function_app", None)
@@ -469,6 +578,7 @@ class SeparateHosts(Site):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.key = TestKey()
         shared = dict(MAIL_APPROVAL_DB=str(Path(self.tmp) / "approval.sqlite"), MAIL_APPROVAL_ORIGIN=ORIGIN,
+                      MAIL_APPROVAL_SITE_TOKEN_FILE=str(Path(self.tmp) / "site-token"),
                       MAIL_MAILBOX_ID="sample", MAIL_APPROVAL_GOOGLE_CLIENT_ID=GOOGLE.client,
                       MAIL_APPROVAL_OWNER_EMAIL=GOOGLE.email)
         if "SYSTEMROOT" in os.environ:
@@ -477,7 +587,6 @@ class SeparateHosts(Site):
         self.env = self.enterContext(patch.dict(os.environ, dict(shared, GOOGLE_CLIENT_SECRET=secrets.token_urlsafe()),
                                                 clear=True))
         self.enterContext(google())
-        self.browser = create_app().test_client()
         keys = Path(self.tmp) / "google-keys.json"
         keys.write_text(json.dumps(GOOGLE.jwks()), encoding="ascii")
         self.trust = Path(self.tmp) / "trust.sqlite"
@@ -507,7 +616,9 @@ class SeparateHosts(Site):
         line = process.stdout.readline()
         if not line.strip().isdecimal():
             self.fail("Guard process did not start: " + process.stderr.read()[-2000:])
-        url = f"http://127.0.0.1:{int(line)}/api/"
+        self.env["MAIL_APPROVAL_GUARD_URL"] = f"http://127.0.0.1:{int(line)}"
+        self.browser = create_app().test_client()
+        url = self.env["MAIL_APPROVAL_GUARD_URL"] + "/api/"
         opener = build_opener(ProxyHandler({}))
 
         def call(route, **fields):
@@ -527,7 +638,7 @@ class SeparateHosts(Site):
 
     def write(self, change):
         """A writer of the shared decision store, such as the owner site or anyone with data access to it."""
-        state, _ = mirror()
+        state, _ = draft()
         state.store.update(state.owner_key, change, {})
 
     def attachment(self, guard):
@@ -535,12 +646,26 @@ class SeparateHosts(Site):
         return guard("prepare_attachment", message_id="a", attachment_id=key)[1]
 
     def test_guard_pins_and_verifies_the_owner_passkey_itself(self):
-        guard = self.start_guard()
+        guard = self.start_guard(MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="false", MAIL_MAX_AGE_DAYS="0")
+        self.assertFalse(self.trust.exists())
+        self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
+        self.assertNotEqual(local_site_token(), self.token)
+        self.assertNotIn("MAIL_TOKEN_FILE", os.environ)
+        self.assertEqual(guard("owner_enrollment")[0], 403)
         self.login()
-        self.assertIn("Zatím žádná žádost", self.get("/").text)
-        item = guard("prepare_exception", **REQUEST)[1]
+        self.assertIn('action="/register"', self.get("/").text)
         self.assertTrue(self.trust.exists())
         self.enroll(self.key)
+        state, cleared = draft()
+        self.assertFalse(cleared)
+        self.assertIsNone(state.store.read(state.key))
+        self.assertEqual(guard("policy")[1]["max_age_days"], 0)
+        self.assertFalse(guard("policy")[1]["exceptions"]["enabled"])
+        self.assertFalse(guard("policy")[1]["attachment_originals"])
+        guard = self.start_guard(MAIL_MAX_AGE_DAYS="90")
+        self.login()
+        self.assertIn('action="/review"', self.get("/").text)
+        item = guard("prepare_exception", **REQUEST)[1]
         self.assertEqual(self.approve_on_site(item["user_code"], self.key).status_code, 200)
         record = self.stored()
         self.assertEqual(record["status"], "approved")
@@ -549,7 +674,6 @@ class SeparateHosts(Site):
         status, result = guard("exception_status", request_id=item["request_id"])
         self.assertEqual((status, result["status"], result["emails"][0]["body"]), (200, "completed", "Order 42"))
         self.assertEqual(guard("exception_status", request_id=item["request_id"]), (200, {"status": "consumed"}))
-        self.assertEqual(mirror()[1]["passkey"]["credential_id"], encode(self.key.raw_id))
 
         item = self.attachment(guard)
         self.assertEqual(self.approve_on_site(item["user_code"], self.key).status_code, 200)
@@ -562,25 +686,20 @@ class SeparateHosts(Site):
         self.login()
         intruder = TestKey()
         item = guard("prepare_exception", **REQUEST)[1]
-        # A valid registration of another passkey, without Google's signature for the owner.
-        forged = enrollment(intruder, mirror()[1]["issuer"], google=GoogleIssuer())
-        self.write(lambda state: dict(state, proposal=forged))
-        self.assertEqual(self.approve_on_site(item["user_code"], intruder).status_code, 200)
-        self.assertEqual(self.stored()["status"], "approved")
-        self.assertEqual(guard("exception_status", request_id=item["request_id"]), (200, {"status": "denied"}))
+        forged = dict(credential_id=encode(intruder.raw_id), public_key=encode(intruder.cose), sub="owner-sub")
+        self.write(lambda state: dict(state, passkey=forged))
+        self.assertEqual(self.form("/review", code=item["user_code"]).status_code, 403)
+        self.assertEqual(self.stored()["status"], "pending")
         self.assertNotIn("assertion", self.stored())
-        self.assertEqual((mirror()[1]["passkey"], mirror()[1]["proposal"]), (None, None))
-
-        item = guard("prepare_exception", **REQUEST)[1]
         self.enroll(self.key)
         self.assertEqual(self.approve_on_site(item["user_code"], self.key).status_code, 200)
         self.assertEqual(guard("exception_status", request_id=item["request_id"])[1]["status"], "completed")
 
-        # The writer swaps the published passkey; the site follows it, the guard does not.
+        # Neither party trusts a public key in shared storage, even on a new login.
         item = self.attachment(guard)
-        self.write(lambda state: dict(state, passkey=dict(credential_id=encode(intruder.raw_id),
-                                                          public_key=encode(intruder.cose), sub="owner-sub")))
-        self.assertEqual(self.approve_on_site(item["user_code"], intruder).status_code, 200)
+        self.write(lambda state: dict(state, passkey=forged))
+        self.login()
+        self.assertEqual(self.approve_on_site(item["user_code"], intruder).status_code, 403)
         self.assertEqual(guard("attachment_status", request_id=item["request_id"]), (200, {"status": "denied"}))
         self.assertNotIn("assertion", self.stored())
 
@@ -593,14 +712,17 @@ class SeparateHosts(Site):
         self.assertEqual(guard("exception_status", request_id=item["request_id"])[1]["status"], "completed")
         item = guard("prepare_exception", **REQUEST)[1]
         # The writer publishes its own issuance key and reissues the request with a wider scope.
-        state, _ = mirror()
+        state, _ = draft()
         other = Ed25519PrivateKey.generate()
         wider = dict(self.stored(), scope=dict(self.stored()["scope"], subject=""))
         wider["issuance"] = encode(other.sign(state._request_digest(wider).encode("ascii")))
         state.store.update(state.key, lambda data: dict(data, request=wider), {})
         self.write(lambda current: dict(current, issuer=encode(other.public_key().public_bytes_raw())))
-        self.assertEqual(self.approve_on_site(item["user_code"], self.key).status_code, 200)
-        self.assertEqual(guard("exception_status", request_id=item["request_id"]), (200, {"status": "denied"}))
+        self.login()
+        page = self.form("/review", code=item["user_code"])
+        self.assertEqual(page.status_code, 403)
+        self.assertNotIn("data-options=", page.text)
+        self.assertNotIn("assertion", self.stored())
 
     def test_site_rejects_modified_issuance_before_requesting_a_passkey(self):
         guard = self.start_guard()

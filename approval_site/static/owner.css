@@ -37,7 +37,7 @@ button:hover { background: #dfebeb; }
 .actions form { flex: 1 0 auto; }
 .actions button, main > form button { width: 100%; }
 #status:empty { margin: 0; }
-.notice { margin-top: 0; padding: .6rem .8rem; border-left: 4px solid var(--ink); background: #e3efed; }
+.notice { margin-top: 0; padding: .6rem .8rem; background: #e3efed; }
 footer { border-top: 1px solid var(--rule); padding-top: .5rem; }
 footer button { border: none; background: none; padding-inline: 0; }
 @media (max-width: 32rem) {

@@ -24,7 +24,7 @@ from guard.http import dispatch
 from guard.model import Attachment, Message
 from guard.service import Guard, Policy
 from test_documents import CSV, parsed
-from test_exceptions import ORIGIN, REQUEST, enroll, fixture, google, owner_decides, post, settings, shared
+from test_exceptions import ORIGIN, REQUEST, anchors, enroll, fixture, google, owner_decides, post, settings
 from test_quota import Blob
 
 BLOBS = dict(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
@@ -105,8 +105,7 @@ class Assertions(unittest.TestCase):
         self.provider.calls.clear()
 
     def enrolled(self, item, azure=False):
-        _, record, _ = shared(azure)
-        if not record.get("passkey") and not record.get("proposal"):
+        if not anchors(azure)[1]:
             enroll(azure=azure)
         return item
 
@@ -253,9 +252,9 @@ class Assertions(unittest.TestCase):
                 self.assertEqual(result["status"], "completed")
                 if route == "attachment_status":
                     self.assertEqual(base64.b64decode(result["attachment"]["content_base64"]), CSV)
-        # Rewriting the copy the site displays changes nothing the guard relies on.
+        # Neither party sources public anchors from this shared store.
         item = self.history()
-        state, _, _ = shared()
+        state = store()
         forged = dict(credential_id=encode(other.raw_id), public_key=encode(other.cose), sub="owner-sub")
         state.store.update(state.owner_key, lambda current: dict(current, passkey=forged), {})
         self.provider.calls.clear()
@@ -272,7 +271,7 @@ class Assertions(unittest.TestCase):
                 Path(self.env["MAIL_APPROVAL_TRUST_DB"]).unlink()  # the operator's reset
                 self.assertEqual(post(route, request_id=item["request_id"]), (200, {"status": "denied"}))
                 self.assertFalse(self.provider.calls)
-                self.assertIsNone(shared()[1]["passkey"])
+                self.assertIsNone(anchors()[1])
 
     def test_missing_settings_or_shared_trust_store_never_create_requests(self):
         variants = {

@@ -30,8 +30,9 @@ class Google:
                     purpose=purpose, silent=silent, expires=time.time() + 300)
         challenge = urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         params = dict(response_type="code", scope="openid email", client_id=self.client, redirect_uri=self.redirect,
-                      state=flow["state"], nonce=flow["nonce"], code_challenge=challenge, code_challenge_method="S256",
-                      login_hint=self.email)
+                      state=flow["state"], nonce=flow["nonce"], code_challenge=challenge, code_challenge_method="S256")
+        if purpose == "enroll":
+            params["login_hint"] = self.email
         if silent:
             params["prompt"] = "none"
         return flow, "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params)

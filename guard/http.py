@@ -49,7 +49,7 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         return 400, {"error": "Invalid JSON request."}
     if operation == "policy":
         try:
-            policy = exceptions.describe(Policy.from_env())
+            policy = exceptions.describe(Policy.from_env(), azure=caller is not None)
             if policy["attachment_previews"]:
                 policy["attachment_preview_batch"] = dict(max_files=documents.MAX_BATCH,
                                                           max_chars=policy["max_chars"], max_bytes=documents.MAX_OUTPUT)

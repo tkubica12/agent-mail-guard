@@ -7,10 +7,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-from authenticator import GOOGLE, OWNER, enrollment
-from guard.approval import Approvals, Unavailable, decode
+from authenticator import GOOGLE, OWNER, enrollment, login
+from guard.approval import Approvals, Unavailable
+from guard.enrollment import Trust
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import BODY, ImapBackend
@@ -44,25 +43,23 @@ def google():
     return patch("guard.enrollment.open_request", side_effect=GOOGLE.serve)
 
 
-def shared(azure=False):
+def anchors(azure=False):
     state = Approvals.configured(azure=azure)
-    record = state.store.read(state.owner_key) or {}
-    return state, record, Ed25519PublicKey.from_public_bytes(decode(record["issuer"])) if "issuer" in record else None
+    issuer, key = Trust.configured(state, azure=azure).anchors()
+    return state, key, issuer
 
 
-def enroll(key=OWNER, *, azure=False, **claims):
-    """The owner site's first sign-in: a passkey proposal that Google confirmed."""
-    state, record, _ = shared(azure)
-    proposal = enrollment(key, record["issuer"], **claims)
-    state.store.update(state.owner_key, lambda current: dict(current, proposal=proposal), {})
+def enroll(key=OWNER, *, azure=False):
+    trust = Trust.configured(Approvals.configured(azure=azure), azure=azure)
+    start = trust.sync(**login())
+    trust.sync(**enrollment(key, start["issuer"], start["challenge"]))
 
 
 def owner_decides(user_code, allow=True, *, azure=False, key=OWNER):
     """The owner site's role: enroll on first use, review the code, then deny or store a signed approval."""
-    _, record, _ = shared(azure)
-    if not record.get("passkey") and not record.get("proposal"):
+    state, pinned, issuer = anchors(azure)
+    if not pinned:
         enroll(key, azure=azure)
-    state, _, issuer = shared(azure)
     review = state.review(user_code, "owner", issuer)
     state.decide("owner", review["challenge"], allow, issuer, key.assertion(review["challenge"]) if allow else None)
     return review
@@ -128,7 +125,7 @@ class Historical(unittest.TestCase):
         key = dict(request_id=item["request_id"])
         self.assertEqual(post("exception_status", **key), (200, {"status": "pending"}))
         self.assertEqual(post("exception_status", **key)[0], 429)
-        state, _, issuer = shared()
+        state, _, issuer = anchors()
         for _ in range(5):
             self.assertRaises(Unavailable, state.review, "00000000", "owner", issuer)
         self.assertRaises(Unavailable, state.review, item["user_code"], "owner", issuer)
@@ -141,7 +138,7 @@ class Historical(unittest.TestCase):
     def test_expiry_before_decision_before_claim_and_after_read(self):
         with patch("time.time", return_value=1800000000) as clock:
             item = self.prepare()
-            state, _, issuer = shared()
+            state, _, issuer = anchors()
             review = state.review(item["user_code"], "owner", issuer)
             clock.return_value += 300
             self.assertRaises(Unavailable, state.decide, "owner", review["challenge"], True, issuer,

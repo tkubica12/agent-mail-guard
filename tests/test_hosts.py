@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import os
 import secrets
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import azure.functions as func
 from mcp import ClientSession, StdioServerParameters
@@ -17,7 +19,8 @@ from waitress import create_server
 import function_app
 import local_server
 import mail_reader
-from guard.http import dispatch
+from guard.enrollment import local_site_token
+from guard.http import ROUTES, dispatch
 from guard.model import Message, NotFound, SearchPage, SyncPage
 from guard.service import Guard, Policy
 
@@ -118,6 +121,57 @@ class Hosts(unittest.TestCase):
         self.assertEqual(status, [401, 401, 200, 405, 404])
         self.configure.assert_called_once()
 
+    def test_site_and_agent_are_disjoint_on_every_route(self):
+        def request(caller, provider="aad"):
+            return func.HttpRequest(method="POST", url="https://guard.example.org/", body=b"{}",
+                                    headers={"x-ms-client-principal-id": caller, "x-ms-client-principal-idp": provider})
+
+        with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
+                                         MAIL_APPROVAL_SITE_OBJECT_ID="SITE"), clear=True):
+            for route in ROUTES:
+                with self.subTest(route=route):
+                    self.assertEqual(getattr(function_app, route)(request("site")).status_code, 403)
+            for caller in ("", "agent", "someone"):
+                self.assertEqual(function_app.owner_enrollment(request(caller)).status_code, 403)
+            self.assertEqual(function_app.owner_enrollment(request("site", "google")).status_code, 403)
+            self.assertEqual(function_app.owner_enrollment(request("site")).status_code, 400)
+            os.environ["ALLOWED_CALLER_OBJECT_IDS"] = "agent,site"
+            self.assertEqual(function_app.owner_enrollment(request("site")).status_code, 403)
+            self.assertEqual(function_app.policy(request("site")).status_code, 403)
+            self.assertEqual(function_app.policy(request("agent")).status_code, 200)
+        self.assertEqual(dispatch("owner_enrollment", b"{}", caller="agent")[0], 404)
+        self.configure.assert_not_called()
+
+    def test_local_guard_provisions_a_distinct_enrollment_only_token(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            token = secrets.token_urlsafe()
+            no_site = local_server.application(token.encode())
+            os.environ["MAIL_APPROVAL_SITE_TOKEN_FILE"] = str(Path(tmp) / "site-token")
+            app = local_server.application(token.encode())
+            site = local_site_token()
+            self.assertNotEqual(token, site)
+            self.assertRaises(ValueError, local_server.application, site.encode())
+
+            def send(host, auth, route="owner_enrollment", **changes):
+                env = dict(REQUEST_METHOD="POST", PATH_INFO="/api/" + route, REMOTE_ADDR="127.0.0.1",
+                           HTTP_AUTHORIZATION="Bearer " + auth, CONTENT_TYPE="application/json", CONTENT_LENGTH="2",
+                           HTTP_X_MS_CLIENT_PRINCIPAL_ID="site", HTTP_X_MS_CLIENT_PRINCIPAL_IDP="aad")
+                env["wsgi.input"] = io.BytesIO(b"{}")
+                status = []
+                host(dict(env, **changes), lambda code, headers: status.append(int(code[:3])))
+                return status[0]
+
+            self.assertEqual(send(no_site, site), 403)
+            self.assertEqual(send(app, token), 403)
+            self.assertEqual(send(app, site, REMOTE_ADDR="192.0.2.1"), 403)
+            self.assertEqual(send(app, site, HTTP_ORIGIN="https://owner.example.org"), 403)
+            self.assertEqual(send(app, site, CONTENT_LENGTH="16385"), 413)
+            self.assertEqual(send(app, site), 400)
+            for route in ROUTES:
+                self.assertEqual(send(app, site, route), 401)
+            self.assertEqual(send(local_server.application(token.encode()), site), 400)
+        self.configure.assert_not_called()
+
     def test_older_guard_does_not_advertise_batch_tool(self):
         policy = dict(access="read", attachment_previews=True)
         with patch.object(mail_reader, "_call", return_value=policy), \
@@ -126,6 +180,32 @@ class Hosts(unittest.TestCase):
             names = {t.name for t in asyncio.run(mail_reader.server.list_tools())}
         self.assertIn(mail_reader.prefix + "_attachment_preview", names)
         self.assertNotIn(mail_reader.prefix + "_attachment_previews", names)
+
+    def test_only_policy_404_selects_three_basic_tools(self):
+        with patch.dict(os.environ, {"MAIL_GUARD_URL": "https://guard.example.org"}, clear=True):
+            for status in (404, 403, 500, 503):
+                error = HTTPError("https://guard.example.org/api/policy", status, "Unavailable", {}, None)
+                with self.subTest(status=status), patch.object(mail_reader, "open_request", side_effect=error), \
+                        patch.object(mail_reader, "server", mail_reader.MailServer("test")):
+                    if status == 404:
+                        mail_reader.register()
+                        self.assertRaises(mail_reader.ToolError, mail_reader._call, "read", {"message_id": "a"})
+                    else:
+                        self.assertRaises(mail_reader.ToolError, mail_reader.register)
+                    names = {t.name for t in asyncio.run(mail_reader.server.list_tools())}
+                    basic = {mail_reader.prefix + "_" + op for op in ("search", "sync", "read")}
+                    self.assertEqual(names, basic if status == 404 else set())
+        with patch.object(mail_reader, "_call", return_value={}):
+            self.assertRaises(mail_reader.ToolError, mail_reader.register)
+
+    def test_no_file_tools_from_disabled_or_inventory_only_policy(self):
+        for inventory in (False, True):
+            policy = dict(access="read", attachments=inventory, attachment_previews=False, attachment_originals=False)
+            with patch.object(mail_reader, "_call", return_value=policy), \
+                    patch.object(mail_reader, "server", mail_reader.MailServer("test")):
+                mail_reader.register()
+                names = {t.name for t in asyncio.run(mail_reader.server.list_tools())}
+                self.assertEqual(names, {mail_reader.prefix + "_" + op for op in ("search", "sync", "read", "policy")})
 
     def test_stdio_to_loopback(self):
         token = secrets.token_urlsafe()

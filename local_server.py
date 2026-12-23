@@ -7,6 +7,7 @@ import os
 from http import HTTPStatus
 from pathlib import Path
 
+from guard.enrollment import enrollment_response, local_site_token
 from guard.http import MAX_REQUEST, ROUTES, dispatch
 
 
@@ -14,21 +15,33 @@ def application(token: bytes):
     if len(token) < 32 or not token.isascii() or any(b < 33 or b > 126 for b in token):
         raise ValueError("A random ASCII bearer token of at least 32 characters is required")
     local_id = hashlib.sha256(token).hexdigest()
+    site = None
+    if os.getenv("MAIL_APPROVAL_SITE_TOKEN_FILE"):
+        site = local_site_token(create=True).encode("ascii")
+        if hmac.compare_digest(site, token):
+            raise ValueError("Separate site token required")
 
     def handle(env):
         auth = env.get("HTTP_AUTHORIZATION", "").encode("utf-8")
-        if not hmac.compare_digest(auth, b"Bearer " + token):
+        enrollment = env["PATH_INFO"] == "/api/owner_enrollment"
+        if enrollment:
+            if (not site or env.get("REMOTE_ADDR") != "127.0.0.1" or "HTTP_ORIGIN" in env
+                    or not hmac.compare_digest(auth, b"Bearer " + site)):
+                return 403, {"error": "Caller not allowed."}
+        elif not hmac.compare_digest(auth, b"Bearer " + token):
             return 401, {"error": "Authentication required."}
         if env["REQUEST_METHOD"] != "POST":
             return 405, {"error": "Use POST."}
         path = env["PATH_INFO"]
-        if path not in {"/api/" + route for route in ROUTES}:
+        if not enrollment and path not in {"/api/" + route for route in ROUTES}:
             return 404, {"error": "Unknown operation."}
         if env.get("CONTENT_TYPE", "").partition(";")[0].lower() != "application/json":
             return 415, {"error": "JSON required."}
         size = env.get("CONTENT_LENGTH", "")
         if not size.isdecimal() or len(size) > 6 or int(size) > MAX_REQUEST:
             return 413, {"error": "Invalid request size."}
+        if enrollment:
+            return enrollment_response(env["wsgi.input"].read(int(size)), azure=False)
         return dispatch(path[5:], env["wsgi.input"].read(int(size)), local_id=local_id)
 
     def serve(env, start_response):

@@ -20,21 +20,18 @@
   <main>
     {% if view == 'login' %}
       <h1>{{ t('Schválení přístupu k poště', 'Review mail access') }}</h1>
-      <p>{{ t('Přihlaste se Google účtem vlastníka schránky. Přihlášení samo o sobě agentovi přístup nedá.',
-               'Sign in with the mailbox owner’s Google account. Signing in does not grant the agent access.') }}</p>
+      <p>{{ t('Použijte účet Google vlastníka schránky. Při prvním přihlášení si vytvoříte přístupový klíč. Kód žádosti zatím nepotřebujete.',
+               'Use the mailbox owner’s Google account. On your first visit, you’ll create a passkey. You don’t need a request code yet.') }}</p>
       <a class="primary" href="/login">{{ t('Přihlásit se přes Google', 'Sign in with Google') }}</a>
-    {% elif view == 'waiting' %}
-      <h1>{{ t('Zatím žádná žádost', 'No request yet') }}</h1>
-      <p>{{ t('Nejprve požádejte agenta o přístup. Dá vám kód, který zadáte zde.',
-               'First ask your agent for access. It gives you a code to enter here.') }}</p>
     {% elif view == 'enroll' %}
       <h1>{{ t('Vytvořte přístupový klíč', 'Create your passkey') }}</h1>
-      <p>{{ t('Jednorázové nastavení. Zařízení si vyžádá otisk prstu, obličej nebo zámek obrazovky a klíč uloží do svého správce hesel. Potom nastavení ještě jednou potvrdíte u Googlu.',
-               'One-time setup. Your device asks for a fingerprint, face or screen lock and saves the passkey in its password manager. You then confirm the setup with Google once more.') }}</p>
-      <p>{{ t('Použijte vlastní zařízení, které agent neovládá. Tento klíč pak potvrzuje každé další schválení a změnit ho může jen správce Guardu.',
-               'Use your own device that the agent does not control. This passkey then confirms every approval; only the Guard administrator can change it.') }}</p>
+      <p>{{ t('Na vlastním zařízení mimo dosah agenta potvrďte vytvoření klíče otiskem prstu, obličejem nebo zámkem obrazovky. Google může znovu požádat o přihlášení.',
+               'Use a device the agent can’t control. Confirm with your fingerprint, face or screen lock. Google may ask you to sign in again.') }}</p>
+      <p>{{ t('Klíčem budete schvalovat jednotlivé žádosti. Jeho vytvořením nikomu přístup nedáte.',
+               'Use this passkey to approve individual requests. Creating it grants no access.') }}</p>
     {% elif view == 'code' %}
-      {% if enrolled %}<p class="notice" role="status">{{ t('Přístupový klíč je uložen.', 'Passkey saved.') }}</p>{% endif %}
+      {% if enrolled %}<p class="notice" role="status">{{ t('Guard ověřil a uložil váš klíč. Pokud nemáte žádost, můžete se odhlásit.',
+                                                             'Guard verified and saved your passkey. If you have no request, you can sign out.') }}</p>{% endif %}
       <h1>{{ t('Zadejte kód žádosti', 'Enter the request code') }}</h1>
       <p id="hint">{{ t('Použijte osm znaků z konverzace, ve které jste požádali o hledání nebo o soubor. Kód platí pět minut a pouze zobrazí podrobnosti.',
                        'Use the eight characters from the conversation where you requested a search or a file. The code lasts five minutes and only shows the details.') }}</p>
@@ -85,6 +82,10 @@
     {% elif view == 'denied' %}
       <h1>{{ t('Žádost zamítnuta', 'Request denied') }}</h1>
       <p>{{ t('Agent nezískal požadovaný přístup.', 'The agent was not granted the requested access.') }}</p>
+    {% elif view == 'limited' %}
+      <h1>{{ t('Příliš mnoho pokusů', 'Too many attempts') }}</h1>
+      <p role="alert">{{ t('Počkejte minutu a znovu se přihlaste.', 'Wait a minute, then sign in again.') }}</p>
+      <a href="/login">{{ t('Přihlásit se přes Google', 'Sign in with Google') }}</a>
     {% else %}
       <h1>{{ t('Ověření se nezdařilo', 'Verification failed') }}</h1>
       <p role="alert">{{ t('Zkontrolujte přihlášení, kód a dobu platnosti. Při nejistém výsledku ověřte stav žádosti.',

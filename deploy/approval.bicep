@@ -4,6 +4,10 @@
 param ownerName string
 param location string = resourceGroup().location
 param guardStorageName string
+@description('Fixed HTTPS guard origin, without /api or trailing slash.')
+param guardUrl string
+@description('Guard resource for managed identity: client ID GUID or a registered application ID URI. Token must use v2 aud = apiClientId.')
+param guardResource string
 @description('Match MAIL_MAILBOX_ID on the guard.')
 param mailboxId string
 @description('Exact HTTPS origin without trailing slash.')
@@ -72,6 +76,8 @@ resource owner 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'AzureWebJobsDisableHomepage', value: 'true' }
         { name: 'MAIL_APPROVAL_BLOB_URL', value: '${guardStorage.properties.primaryEndpoints.blob}mail-guard-approvals' }
         { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
+        { name: 'MAIL_APPROVAL_GUARD_URL', value: guardUrl }
+        { name: 'MAIL_APPROVAL_GUARD_RESOURCE', value: guardResource }
         { name: 'MAIL_MAILBOX_ID', value: mailboxId }
         { name: 'MAIL_APPROVAL_GOOGLE_CLIENT_ID', value: googleClientId }
         { name: 'MAIL_APPROVAL_OWNER_EMAIL', value: ownerEmail }
@@ -100,3 +106,4 @@ resource decisionAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 output ownerUrl string = 'https://${owner.properties.defaultHostName}'
+output approvalSiteObjectId string = owner.identity.principalId

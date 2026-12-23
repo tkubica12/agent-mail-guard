@@ -247,3 +247,7 @@ class Outputs(unittest.TestCase):
                          ["unsupported", "unsupported", "unsupported", "available", "limit"])
         self.assertEqual(g.attachments("id", True), result)
         self.assertNotIn("content_base64", str(result))
+        with patch.dict("os.environ", {"MAIL_ALLOW_ATTACHMENTS": "true"}, clear=True):
+            disabled = Guard(g.provider, Policy.from_env())
+            self.assertFalse(disabled.files_enabled)
+            self.assertEqual(disabled.attachments("id")["attachments"], [])
