@@ -890,6 +890,28 @@ At most 20 verification attempts per mailbox per rolling minute, including
 retries (`429`). If confirmation is interrupted, sign in again. A completed
 pin goes straight to code entry. An incomplete setup grants nothing.
 
+**Site errors:** the owner site answers rejected sign-ins, codes and proofs
+with `403` and throttling with `429`. A failed dependency returns `503` with
+a page that shows one fixed phase code and a link to a clean start. Its log
+line contains only that code. The failed callback is never replayed to
+Google, and callback pages send no `Referer`.
+
+| Code | Failed step |
+| --- | --- |
+| `google-code` | Google rejected the authorization code (`invalid_grant`, e.g. used or expired) |
+| `google-client` | Google rejected the client (`invalid_client`, `unauthorized_client` or `401`) |
+| `google-token` | other token endpoint error, network failure or no ID token |
+| `google-keys` | loading Google's signing keys |
+| `identity` | the site's managed identity token for `MAIL_APPROVAL_GUARD_RESOURCE` |
+| `guard-401` | the guard's Easy Auth rejected the site's token |
+| `guard-404` | no `/api/owner_enrollment` at `MAIL_APPROVAL_GUARD_URL` |
+| `guard-5xx`, `guard-http` | guard server error, or another unexpected status |
+| `guard-timeout`, `guard-network` | no answer within 30 seconds, or a failed connection |
+| `guard-reply` | unusable `200` reply |
+| `draft-save`, `draft-read`, `draft-clear` | registration draft storage (the key is already pinned at `draft-clear`) |
+| `decisions` | decision storage during review or decision |
+| `site` | any other site failure |
+
 **Reset** for a lost passkey or a new owner: delete the guard's trust record
 (its blob in `mail-guard-trust`, or the `MAIL_APPROVAL_TRUST_DB` file). The
 guard creates a new issuance key; requests, approvals and enrollment

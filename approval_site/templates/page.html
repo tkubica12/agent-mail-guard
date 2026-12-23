@@ -86,6 +86,12 @@
       <h1>{{ t('Příliš mnoho pokusů', 'Too many attempts') }}</h1>
       <p role="alert">{{ t('Počkejte minutu a znovu se přihlaste.', 'Wait a minute, then sign in again.') }}</p>
       <a href="/login">{{ t('Přihlásit se přes Google', 'Sign in with Google') }}</a>
+    {% elif view == 'unavailable' %}
+      <h1>{{ t('Služba není dostupná', 'Service unavailable') }}</h1>
+      <p role="alert">{{ t('Krok se nepodařilo dokončit. Začněte znovu. Pokud chyba trvá, sdělte správci kód fáze.',
+                           'This step could not finish. Start again. If the error persists, give the administrator the phase code.') }}</p>
+      <p>{{ t('Kód fáze', 'Phase code') }}: <code>{{ phase }}</code></p>
+      <a href="/">{{ t('Začít znovu', 'Start again') }}</a>
     {% else %}
       <h1>{{ t('Ověření se nezdařilo', 'Verification failed') }}</h1>
       <p role="alert">{{ t('Zkontrolujte přihlášení, kód a dobu platnosti. Při nejistém výsledku ověřte stav žádosti.',

@@ -5,6 +5,7 @@ shared decision store. The guard independently verifies every decision.
 """
 
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import re
 import secrets
 import time
 from datetime import date, timedelta
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from cryptography.hazmat.primitives import hashes
@@ -33,9 +34,10 @@ from guard.azure import managed_identity_token, open_request
 from guard.enrollment import (
     CHALLENGE, MAX_ENROLLMENT, local_site_token, login_nonce, nonce, registered, registration_json, settings,
 )
-from .oidc import RETRY, Google
+from .oidc import RETRY, Failure, Google, stage
 
 UV = UserVerificationRequirement.REQUIRED
+GUARD_STATUS = {401: "guard-401", 404: "guard-404"}
 
 
 def session_key(secret, origin, mailbox):
@@ -71,30 +73,38 @@ def create_app():
 
     def page(view, **kwargs):
         lang = session.get("lang", "cs")
+        # Pages at /callback use no-referrer, so a POST from them would carry a null Origin.
+        signed_in = owner() and request.path != "/callback"
         return render_template("page.html", lang=lang, t=lambda cs, en: cs if lang == "cs" else en,
-                               view=view, signed_in=owner(), **kwargs)
+                               view=view, signed_in=signed_in, **kwargs)
 
     def sync(**fields):
-        token = managed_identity_token(resource) if azure else site_token
+        with stage("identity"):
+            token = managed_identity_token(resource) if azure else site_token
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
         req = Request(guard + "/api/owner_enrollment", data=json.dumps(fields).encode(), headers=headers)
         try:
             with open_request(req, timeout=30) as response:
                 if response.status != 200:
                     raise Unavailable()
-                result = json.loads(response.read(MAX_ENROLLMENT))
+                raw = response.read(MAX_ENROLLMENT)
         except HTTPError as exc:
             if exc.code == 403:
                 raise Unavailable() from None
             if exc.code == 429:
                 abort(429)
-            raise
-        Ed25519PublicKey.from_public_bytes(decode(result["issuer"]))
-        if "challenge" in result:
-            if not re.fullmatch(CHALLENGE, result["challenge"]) or not time.time() < result["expires"] <= time.time() + 360:
+            raise Failure(GUARD_STATUS.get(exc.code, "guard-5xx" if exc.code >= 500 else "guard-http")) from None
+        except (OSError, http.client.HTTPException) as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            raise Failure("guard-timeout" if isinstance(reason, TimeoutError) else "guard-network") from None
+        with stage("guard-reply"):
+            result = json.loads(raw)
+            Ed25519PublicKey.from_public_bytes(decode(result["issuer"]))
+            if "challenge" in result:
+                if not re.fullmatch(CHALLENGE, result["challenge"]) or not time.time() < result["expires"] <= time.time() + 360:
+                    raise Unavailable()
+            elif not passkey(result["credential_id"], result["public_key"]):
                 raise Unavailable()
-        elif not passkey(result["credential_id"], result["public_key"]):
-            raise Unavailable()
         return result
 
     def issuer():
@@ -120,7 +130,8 @@ def create_app():
     @app.after_request
     def headers(response):
         response.headers.update({
-            "Cache-Control": "no-store", "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer" if request.path == "/callback" else "same-origin",
             "X-Frame-Options": "DENY", "Strict-Transport-Security": "max-age=31536000",
             "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
                                        "form-action 'self' https://accounts.google.com; frame-ancestors 'none'; "
@@ -134,10 +145,12 @@ def create_app():
             return page("failed"), 403
         if isinstance(error, HTTPException):
             return page("limited" if error.code == 429 else "failed"), error.code
-        logging.error("Owner verification or approval service unavailable")
-        # Functions WSGI includes 5xx bodies in exceptions. Never render a
-        # session-specific page (including CSRF form fields) on this path.
-        return "Service unavailable. / Služba není dostupná.", 503
+        phase = error.phase if isinstance(error, Failure) else "site"
+        logging.error("Owner verification or approval service unavailable: %s", phase)
+        lang = session.get("lang", "cs")
+        # No session data or forms: only the fixed phase label and a link to start again.
+        return render_template("page.html", lang=lang, t=lambda cs, en: cs if lang == "cs" else en,
+                               view="unavailable", signed_in=False, phase=phase), 503
 
     @app.get("/")
     def home():
@@ -201,7 +214,8 @@ def create_app():
         else:
             if not owner() or time.time() >= session["enroll_until"]:
                 abort(403)
-            draft = approvals.store.read(approvals.owner_key)
+            with stage("draft-read"):
+                draft = approvals.store.read(approvals.owner_key)
             if digest(draft) != flow["draft"]:
                 raise Unavailable()
             result = sync(challenge=challenge, id_token=token, registration=draft)
@@ -209,7 +223,8 @@ def create_app():
                     nonce(origin, mailbox, result["issuer"], result["credential_id"],
                           result["public_key"], challenge) != flow["nonce"]):
                 raise Unavailable()
-            approvals.store.update(approvals.owner_key, lambda current: {} if current == draft else current, {})
+            with stage("draft-clear"):
+                approvals.store.update(approvals.owner_key, lambda current: {} if current == draft else current, {})
             session["enrolled"] = True
         session.update(credential_id=result["credential_id"], public_key=result["public_key"])
         return redirect("/", 303)
@@ -233,7 +248,8 @@ def create_app():
             raise Unavailable()
         session.pop("enroll")
         # Only the public registration crosses the redirect via storage. Its digest stays in the signed session.
-        approvals.store.update(approvals.owner_key, lambda _: registration, {})
+        with stage("draft-save"):
+            approvals.store.update(approvals.owner_key, lambda _: registration, {})
         flow, url = google.start(nonce(origin, mailbox, session["issuer"], *found, challenge),
                                  purpose="enroll", silent=True)
         session["flow"] = dict(flow, challenge=challenge, draft=digest(registration))
@@ -242,7 +258,9 @@ def create_app():
     @app.post("/review")
     def review():
         key = credential()
-        item = approvals.review(request.form.get("code", ""), session["sid"], issuer())
+        public = issuer()
+        with stage("decisions"):
+            item = approvals.review(request.form.get("code", ""), session["sid"], public)
         options = generate_authentication_options(
             rp_id=rp, challenge=decode(item["challenge"]), user_verification=UV,
             allow_credentials=[PublicKeyCredentialDescriptor(id=key[0])])
@@ -256,7 +274,9 @@ def create_app():
 
     @app.post("/deny")
     def deny():
-        approvals.decide(session["sid"], request.form["challenge"], False, issuer())
+        challenge, public = request.form["challenge"], issuer()
+        with stage("decisions"):
+            approvals.decide(session["sid"], challenge, False, public)
         return page("denied")
 
     @app.post("/approve")
@@ -274,10 +294,12 @@ def create_app():
             signed = dict(id=raw["id"], rawId=raw["rawId"], type=raw["type"],
                           response={k: raw["response"][k] for k in ("clientDataJSON", "authenticatorData", "signature")})
         except (WebAuthnException, Unavailable, ValueError, KeyError, TypeError):
-            approvals.decide(session["sid"], challenge, False, public)
+            with stage("decisions"):
+                approvals.decide(session["sid"], challenge, False, public)
             raise Unavailable() from None
         # The guard verifies these fields again with the passkey it pinned itself.
-        approvals.decide(session["sid"], challenge, True, public, signed)
+        with stage("decisions"):
+            approvals.decide(session["sid"], challenge, True, public, signed)
         return page("approved")
 
     return app

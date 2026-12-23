@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import html
+import http.client
 import importlib
 import io
 import json
@@ -17,8 +18,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import azure.functions as func
@@ -31,16 +32,19 @@ from webauthn.helpers import bytes_to_base64url as encode
 import function_app
 import local_server
 from approval_site import create_app
+from approval_site.oidc import PHASES
 from authenticator import GOOGLE, GoogleIssuer, TestKey, sha
 from guard.approval import Approvals, digest
 from guard.enrollment import GOOGLE_KEYS, Trust, enrollment_response, local_site_token, nonce
 from guard.model import Attachment, Message
+from guard.quota import SQLiteStore
 from guard.service import Guard, Policy
 from test_documents import CSV, parsed
 from test_exceptions import ORIGIN, REQUEST, fixture, google, post, settings
 from test_quota import Blob
 
 AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
+CODE = "4/synthetic-authorization-code"
 
 
 def options(response):
@@ -51,6 +55,24 @@ def draft():
     """Untrusted public registration waiting for the second callback."""
     state = Approvals.configured(azure=False)
     return state, state.store.read(state.owner_key) or {}
+
+
+class Entry:
+    """A browser that reaches the site only through the packaged Functions entry point."""
+
+    def __init__(self, function):
+        self.function, self.cookie = function.get_user_function(), ""
+
+    def __call__(self, path, **form):
+        headers = {"Host": "owner.example.org", "Cookie": self.cookie}
+        if form:
+            headers.update({"Content-Type": "application/x-www-form-urlencoded", "Origin": ORIGIN})
+        response = self.function(func.HttpRequest(method="POST" if form else "GET", url=ORIGIN + path,
+                                                  body=urlencode(form).encode(), headers=headers))
+        if "Set-Cookie" in response.headers:
+            self.cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+        response.text = response.get_body().decode()
+        return response
 
 
 class Site(unittest.TestCase):
@@ -390,28 +412,191 @@ class Owner(Site):
         self.assertEqual(post("exception_status", **key)[1], {"status": "denied"})
         self.assertFalse(self.provider.calls)
 
-    def test_functions_entry_point_never_falls_back_to_the_platform_page(self):
-        adapter = func.WsgiMiddleware(self.app.wsgi_app)
-        for path in ("/", "/static/passkey.js", "/static/owner.css"):
-            response = adapter.handle(func.HttpRequest(method="GET", url=ORIGIN + path, body=b"", headers={}))
-            self.assertEqual(response.status_code, 200)
-            self.assertTrue(response.get_body())
+    def entry(self):
+        """The packaged Functions entry point, imported with the current settings."""
         self.addCleanup(sys.modules.pop, "approval_site.function_app", None)
         sys.modules.pop("approval_site.function_app", None)
-        self.assertIsInstance(importlib.import_module("approval_site.function_app").app, func.WsgiFunctionApp)
+        function, = importlib.import_module("approval_site.function_app").app.get_functions()
+        trigger = function.get_bindings()[0].get_dict_repr()
+        self.assertEqual((function.get_function_name(), trigger["route"], trigger["authLevel"]),
+                         ("http_app_func", "/{*route}", func.AuthLevel.ANONYMOUS))
+        return function
+
+    def returning(self, location):
+        """Google's redirect back to the site for the request at location, and a valid code exchange."""
+        query = parse_qs(urlsplit(location).query)
+        token = GOOGLE.token(query["nonce"][0])
+        return (f"/callback?code={CODE}&state={query['state'][0]}",
+                lambda req, timeout: io.BytesIO(json.dumps(dict(id_token=token)).encode()))
+
+    def signed_in(self, function):
+        browser = Entry(function)
+        url, exchange = self.returning(browser("/login").headers["Location"])
+        with patch("approval_site.oidc.open_request", side_effect=exchange):
+            self.assertEqual(browser(url).status_code, 303)
+        page = browser("/")
+        return browser, re.search('name="csrf" value="([^"]+)"', page.text)[1], page
+
+    def test_functions_entry_point_matches_the_platform_adapter_and_never_shows_its_page(self):
+        function = self.entry()
+        platform = func.WsgiMiddleware(self.app.wsgi_app)
+        for path in ("/", "/?lang=en", "/static/passkey.js", "/static/owner.css", "/login", "/api/read"):
+            request = func.HttpRequest(method="GET", url=ORIGIN + path, body=b"", headers={"Host": "owner.example.org"})
+            ours, theirs = function.get_user_function()(request), platform.handle(request)
+            self.assertEqual((ours.status_code, ours.mimetype, sorted(k for k, _ in ours.headers.items())),
+                             (theirs.status_code, theirs.mimetype, sorted(k for k, _ in theirs.headers.items())))
+            if path != "/login":
+                self.assertEqual(ours.get_body(), theirs.get_body())
         for missing in ("GOOGLE_CLIENT_SECRET", "MAIL_APPROVAL_OWNER_EMAIL", "MAIL_APPROVAL_ORIGIN", "MAIL_MAILBOX_ID",
                         "MAIL_APPROVAL_GUARD_URL"):
             with self.subTest(missing), patch.dict(os.environ), self.assertLogs(level="ERROR") as logs:
                 del os.environ[missing]
-                sys.modules.pop("approval_site.function_app", None)
-                module = importlib.import_module("approval_site.function_app")
-                function, = module.app.get_functions()
-                trigger = function.get_bindings()[0].get_dict_repr()
-                self.assertEqual((trigger["route"], trigger["authLevel"]), ("/{*route}", func.AuthLevel.ANONYMOUS))
-                response = module.unavailable(func.HttpRequest(method="GET", url=ORIGIN + "/", body=b"", headers={}))
+                response = Entry(self.entry())("/")
                 self.assertEqual(response.status_code, 503)
-                self.assertIn(b"Owner site not configured", response.get_body())
+                self.assertIn("Owner site not configured", response.text)
                 self.assertEqual(logs.output, ["ERROR:root:Owner site configuration incomplete"])
+
+    def test_functions_entry_point_enrolls_and_approves(self):
+        browser, csrf, page = self.signed_in(self.entry())
+        challenge = options(page)["challenge"]
+        registered = browser("/register", csrf=csrf, credential=self.key.response(challenge, enroll=True))
+        self.assertEqual(registered.status_code, 303)
+        url, exchange = self.returning(registered.headers["Location"])
+        with patch("approval_site.oidc.open_request", side_effect=exchange):
+            confirmed = browser(url)
+        self.assertEqual((confirmed.status_code, confirmed.headers["Referrer-Policy"]), (303, "no-referrer"))
+        self.assertIn('class="notice"', browser("/").text)
+        self.assertEqual(Trust.configured(draft()[0], azure=False).anchors()[1], (self.key.raw_id, self.key.cose))
+        item = post("prepare_exception", **REQUEST)[1]
+        challenge = options(browser("/review", csrf=csrf, code=item["user_code"]))["challenge"]
+        approved = browser("/approve", csrf=csrf, challenge=challenge, credential=self.key.response(challenge))
+        self.assertEqual(approved.status_code, 200)
+        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
+
+    def test_functions_entry_point_reports_only_a_fixed_phase(self):
+        function, labels = self.entry(), set()
+
+        def failed(response, phase, logs, *private):
+            labels.add(phase)
+            self.assertEqual(response.status_code, 503)
+            self.assertIn(f"<code>{phase}</code>", response.text)
+            self.assertIn('href="/"', response.text)
+            self.assertNotIn("<form", response.text)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+            self.assertEqual(logs.output, ["ERROR:root:Owner verification or approval service unavailable: " + phase])
+            seen = response.text + str([h for h in response.headers.items() if h[0] != "Set-Cookie"]) + str(logs.output)
+            for value in ("private-detail", CODE, GOOGLE.email, self.env["GOOGLE_CLIENT_SECRET"], *private):
+                self.assertNotIn(value, seen)
+
+        def rejected(code, body=b"private-detail"):
+            return HTTPError("https://example.org/private-detail", code, "private-detail", {}, io.BytesIO(body))
+
+        def reply(raw):
+            def respond(req, timeout):
+                response = io.BytesIO(raw)
+                response.status = 200
+                return response
+            return respond
+
+        detail = "private-detail"
+        google_failures = [
+            ("google-code", rejected(400, b'{"error": "invalid_grant", "error_description": "private-detail"}')),
+            ("google-client", rejected(401, b'{"error": "invalid_client"}')),
+            ("google-client", rejected(400, b'{"error": "unauthorized_client"}')),
+            ("google-client", rejected(401)),
+            ("google-token", rejected(400, b'{"error": "invalid_request"}')),
+            ("google-token", rejected(503)),
+            ("google-token", URLError(TimeoutError(detail))),
+            ("google-token", reply(b'{"error": "private-detail"}')),
+        ]
+        guard_failures = [
+            ("guard-401", rejected(401)), ("guard-404", rejected(404)), ("guard-5xx", rejected(500)),
+            ("guard-5xx", rejected(503)), ("guard-http", rejected(400)), ("guard-timeout", TimeoutError(detail)),
+            ("guard-timeout", URLError(TimeoutError(detail))), ("guard-network", URLError(ConnectionRefusedError(detail))),
+            ("guard-network", http.client.RemoteDisconnected(detail)), ("guard-network", ConnectionResetError(detail)),
+            ("guard-reply", reply(b"private-detail")), ("guard-reply", reply(b'{"issuer": "private-detail"}')),
+        ]
+        for phase, effect in google_failures + [("google-keys", None)] + guard_failures:
+            with self.subTest(phase, effect=type(effect).__name__):
+                browser = Entry(function)
+                url, exchange = self.returning(browser("/login").headers["Location"])
+                google = effect if phase.startswith("google-") and effect is not None else exchange
+                keys = OSError(detail) if phase == "google-keys" else GOOGLE.serve
+                guard = effect if phase.startswith("guard-") else self.guard_request
+                with patch("approval_site.oidc.open_request", side_effect=google) as exchanged, \
+                        patch("guard.enrollment.open_request", side_effect=keys), \
+                        patch("approval_site.open_request", side_effect=guard), self.assertLogs(level="ERROR") as logs:
+                    response = browser(url)
+                failed(response, phase, logs, parse_qs(urlsplit(url).query)["state"][0])
+                self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+                with patch("approval_site.oidc.open_request", side_effect=exchange) as again:
+                    self.assertEqual(browser(url).status_code, 403)  # the used callback is never replayed
+                again.assert_not_called()
+                self.assertEqual(exchanged.call_count, 1)
+
+        for status, view in ((403, "Ověření se nezdařilo"), (429, "Příliš mnoho pokusů")):
+            browser = Entry(function)
+            url, exchange = self.returning(browser("/login").headers["Location"])
+            with patch("approval_site.oidc.open_request", side_effect=exchange), \
+                    patch("approval_site.open_request", side_effect=rejected(status)), self.assertNoLogs(level="ERROR"):
+                response = browser(url)
+            self.assertEqual(response.status_code, status)
+            self.assertIn(view, response.text)
+            self.assertNotIn("<form", response.text)
+
+        state = draft()[0]
+        trust = Trust.configured(state, azure=False)
+
+        def failing(method, key):
+            original = getattr(SQLiteStore, method)
+
+            def call(store, name, *args):
+                if name == key:
+                    raise OSError(detail)
+                return original(store, name, *args)
+
+            return patch.object(SQLiteStore, method, call)
+
+        def register(browser, csrf, page):
+            challenge = options(page)["challenge"]
+            return browser("/register", csrf=csrf, credential=self.key.response(challenge, enroll=True))
+
+        browser, csrf, _ = self.signed_in(function)
+        with patch("approval_site.generate_registration_options", side_effect=RuntimeError(detail)), \
+                self.assertLogs(level="ERROR") as logs:
+            failed(browser("/"), "site", logs, csrf)
+        browser, csrf, page = self.signed_in(function)
+        with failing("update", state.owner_key), self.assertLogs(level="ERROR") as logs:
+            failed(register(browser, csrf, page), "draft-save", logs, csrf)
+        for phase, step in (("draft-read", failing("read", state.owner_key)),
+                            ("draft-clear", failing("update", state.owner_key))):
+            browser, csrf, page = self.signed_in(function)
+            url, exchange = self.returning(register(browser, csrf, page).headers["Location"])
+            self.assertIsNone(trust.anchors()[1])
+            with patch("approval_site.oidc.open_request", side_effect=exchange), step, \
+                    self.assertLogs(level="ERROR") as logs:
+                failed(browser(url), phase, logs, csrf)
+        # Guard pinned the key before the draft could be cleared; the next sign-in continues normally.
+        self.assertEqual(trust.anchors()[1], (self.key.raw_id, self.key.cose))
+        browser, csrf, page = self.signed_in(function)
+        self.assertIn('action="/review"', page.text)
+        item = post("prepare_exception", **REQUEST)[1]
+        with failing("update", state.key), self.assertLogs(level="ERROR") as logs:
+            failed(browser("/review", csrf=csrf, code=item["user_code"]), "decisions", logs, csrf, item["user_code"])
+
+        resource = "00000000-0000-0000-0000-000000000001"
+        self.env.update(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
+                        MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust",
+                        MAIL_APPROVAL_GUARD_URL="https://guard.example.org", MAIL_APPROVAL_GUARD_RESOURCE=resource,
+                        WEBSITE_HOSTNAME="owner.example.org")
+        browser = Entry(self.entry())
+        url, exchange = self.returning(browser("/login").headers["Location"])
+        with patch("approval_site.oidc.open_request", side_effect=exchange), \
+                patch("approval_site.managed_identity_token", side_effect=OSError(detail)), \
+                self.assertLogs(level="ERROR") as logs:
+            failed(browser(url), "identity", logs)
+        self.assertEqual(labels, set(PHASES))
 
     def test_file_review_rejects_missing_user_verification_and_denial(self):
         self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="true")
