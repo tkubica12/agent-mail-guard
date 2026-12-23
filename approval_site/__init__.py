@@ -177,7 +177,6 @@ def create_app():
         types = {"passkey.js": "text/javascript", "owner.css": "text/css"}
         if asset not in types:
             abort(404)
-        # The Functions WSGI adapter buffers iterators without closing files.
         with app.open_resource("static/" + asset) as stream:
             return stream.read(), {"Content-Type": types[asset]}
 
