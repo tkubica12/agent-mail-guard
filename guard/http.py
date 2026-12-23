@@ -4,8 +4,10 @@ import json
 import logging
 import time
 
+from approval_kit import Busy, SlowDown, Unavailable
+
 from . import documents, exceptions
-from .approval import Busy, NotConfigured, SlowDown, Unavailable
+from .approval import NotConfigured
 from .model import NotFound, StaleCursor, SyncUnavailable, UserError
 from .quota import Exceeded, configured_quota
 from .service import Policy, configured
@@ -97,8 +99,8 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
                                             f"{service.policy.max_age_days} days. Older mail is excluded.")
     except exceptions.PolicyError as exc:
         return 422, {"error": str(exc)}
-    except NotConfigured as exc:
-        logging.error(str(exc))  # fixed messages only
+    except NotConfigured:
+        logging.error("Approval configuration unavailable")
         return 503, {"error": "Approval unavailable. No access granted."}
     except Busy:
         return 409, {"error": "Another request is active. Wait for it to finish."}

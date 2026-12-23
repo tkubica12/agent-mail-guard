@@ -5,7 +5,7 @@ import os
 
 import azure.functions as func
 
-from guard.enrollment import enrollment_response
+from guard.approval import enrollment_response
 from guard.http import dispatch
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)

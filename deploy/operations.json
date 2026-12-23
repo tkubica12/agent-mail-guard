@@ -1,0 +1,50 @@
+{
+  "history": {
+    "purpose": "history",
+    "title": {
+      "en": "Allow one search and read of older mail? The subject is a literal substring. Dates are UTC, end exclusive. No files.",
+      "cs": "Povolit jedno hledání a čtení starší pošty? Předmět obsahuje uvedený text. Data jsou v UTC, konec se nepočítá. Bez souborů."
+    },
+    "fields": {
+      "start_date": "str", "end_date": "str", "subject": "str",
+      "max_results": "int", "max_chars": "int", "binding": "str"
+    },
+    "labels": {
+      "start_date": {"en": "First day (UTC)", "cs": "První den (UTC)"},
+      "end_date": {"en": "End (excluded, UTC)", "cs": "Konec (nezahrnutý den, UTC)"},
+      "subject": {"en": "Subject contains", "cs": "Předmět obsahuje"},
+      "max_results": {"en": "Message limit", "cs": "Nejvýše zpráv"},
+      "max_chars": {"en": "Characters per message", "cs": "Znaků na zprávu"},
+      "binding": {"en": "Policy fingerprint", "cs": "Otisk pravidel"}
+    }
+  },
+  "attachment": {
+    "purpose": "attachment",
+    "title": {
+      "en": "Give the agent one unredacted original file? It may contain private data or malware. Deny if you did not request it.",
+      "cs": "Předat agentovi jeden originál bez maskování? Může obsahovat soukromé údaje nebo škodlivý kód. Pokud jste o něj nežádali, žádost zamítněte."
+    },
+    "fields": {
+      "name": "str", "index": "int", "format": "str", "size": "int",
+      "content_type": "str", "subject": "str", "sender": "str", "date": "str?",
+      "message_id": "str", "sha256": "str", "attachment_id": "str", "status": "str",
+      "operation": "str", "binding": "str"
+    },
+    "labels": {
+      "name": {"en": "File", "cs": "Soubor"},
+      "index": {"en": "Attachment number", "cs": "Číslo přílohy"},
+      "format": {"en": "Format", "cs": "Formát"},
+      "size": {"en": "Size in bytes", "cs": "Velikost v bajtech"},
+      "content_type": {"en": "Content type", "cs": "Typ obsahu"},
+      "subject": {"en": "Subject", "cs": "Předmět"},
+      "sender": {"en": "Sender", "cs": "Odesílatel"},
+      "date": {"en": "Date", "cs": "Datum"},
+      "message_id": {"en": "Message ID", "cs": "ID zprávy"},
+      "sha256": {"en": "File SHA-256", "cs": "SHA-256 souboru"},
+      "attachment_id": {"en": "Attachment ID", "cs": "ID přílohy"},
+      "status": {"en": "File status", "cs": "Stav souboru"},
+      "operation": {"en": "Operation", "cs": "Operace"},
+      "binding": {"en": "Message and policy fingerprint", "cs": "Otisk zprávy a pravidel"}
+    }
+  }
+}

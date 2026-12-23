@@ -1,3 +1,0 @@
--r requirements.txt
--r requirements-local.txt
-flask==3.1.3

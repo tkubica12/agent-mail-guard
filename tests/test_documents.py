@@ -27,7 +27,7 @@ from guard.http import dispatch
 from guard.imap import ImapBackend, _encode_id
 from guard.model import Attachment, Message, NotFound
 from guard.service import Guard, Policy
-from test_exceptions import REQUEST, google, owner_decides, post, settings
+from test_exceptions import REQUEST, Kit, google, post, settings
 from test_policy import Fake, PAN, RC
 from test_providers import Mailbox
 
@@ -406,6 +406,7 @@ class Original(unittest.TestCase):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.env = self.enterContext(patch.dict(os.environ, settings(temp), clear=True))
         self.enterContext(google())
+        self.kit = Kit(self, temp)
         self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="true")
         self.g = sample_guard(("same.csv", CSV), ("same.csv", b"other,private\nitem,2"))
         self.detector = None
@@ -424,8 +425,8 @@ class Original(unittest.TestCase):
     def approve(self):
         status, request = self.prepare()
         self.assertEqual(status, 200)
-        review = owner_decides(request["user_code"])
-        self.assertEqual(review["scope"]["size"], len(CSV))
+        scope = self.kit.decide(request["user_code"])
+        self.assertEqual(scope["size"], len(CSV))
         return dict(request_id=request["request_id"])
 
     def test_just_once_including_concurrent_replicas(self):
@@ -436,7 +437,8 @@ class Original(unittest.TestCase):
         self.env.update(MAIL_EXCEPTIONS="false")
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(lambda _: post("attachment_status", **key), range(8)))
-        self.assertEqual(results.count((200, {"status": "consumed"})), 7)
+        self.assertEqual(sum(status == 429 or payload == {"status": "consumed"} for status, payload in results), 7)
+        self.assertEqual(post("attachment_status", **key), (200, {"status": "consumed"}))
         response, = [r for status, r in results if status == 200 and r["status"] == "completed"]
         self.assertEqual(base64.b64decode(response["attachment"]["content_base64"]), CSV)
         self.assertNotIn("private", str(response))
@@ -448,7 +450,7 @@ class Original(unittest.TestCase):
         self.assertEqual(post("exception_status", **key)[0], 404)
         self.assertEqual(post("attachment_status", **key)[1]["status"], "completed")
         request = post("prepare_exception", **REQUEST)[1]
-        owner_decides(request["user_code"])
+        self.kit.decide(request["user_code"])
         key = dict(request_id=request["request_id"])
         self.assertEqual(post("attachment_status", **key)[0], 404)
         self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
@@ -474,7 +476,8 @@ class Original(unittest.TestCase):
     def test_changed_bytes_scope_detector_and_expiry_never_release(self):
         for case in ("bytes", "sender", "policy", "attack", "outage", "expired", "converter", "mode", "quota"):
             with self.subTest(case=case), self.subTest(stage="claim"):
-                with tempfile.TemporaryDirectory() as tmp, patch.dict(self.env, MAIL_APPROVAL_DB=str(Path(tmp)/"db")):
+                with tempfile.TemporaryDirectory() as tmp, patch.dict(self.env, MAIL_APPROVAL_TRUST_DB=str(Path(tmp)/"db")):
+                    self.kit = Kit(self, tmp)
                     self.msg.attachments[0].content = CSV
                     self.msg.sender = ""
                     self.detector = None
@@ -508,4 +511,4 @@ class Original(unittest.TestCase):
             with self.subTest(name=name):
                 self.msg.attachments[0] = Attachment(name, "application/octet-stream", data)
                 self.assertEqual(self.prepare()[0], 404)
-        self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
+        self.kit.fetch.assert_not_called()

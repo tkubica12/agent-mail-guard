@@ -8,10 +8,11 @@ import time
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
-from .approval import Approvals, Unavailable, digest
+from approval_kit import Unavailable, digest
+
+from .approval import client
 from .detector import detector_mode
 from .documents import MAX_FILE, native_version
-from .enrollment import Trust
 from .imap import ImapBackend
 from .model import UserError
 from .quota import FIELDS
@@ -36,7 +37,7 @@ def describe(policy, *, azure=None):
         raise ValueError("Invalid exception limits")
     originals = policy.originals and policy.access == "read"
     if azure is not None and (active or originals):
-        Trust.configured(Approvals.configured(azure=azure), azure=azure)
+        client(azure=azure)
     return dict(access=policy.access, max_age_days=policy.max_age_days, max_results=policy.max_results,
                 max_chars=policy.max_chars, max_mb=policy.max_mb,
                 attachments=False,  # inventory only; never file bytes
@@ -177,22 +178,18 @@ def handle(service, operation, args, caller, local_id):
         raise PolicyError("Original files are disabled. Check policy.")
     if not attachment and not describe(service.policy)["exceptions"]["enabled"]:
         raise PolicyError("Historical access is not available. Check policy.")
-    azure = caller is not None
-    approvals = Approvals.configured(azure=azure)
-    trust = Trust.configured(approvals, azure=azure)
-    if not caller and not local_id:
+    if not (local_id if caller is None else caller):
         raise Unavailable()
+    approvals = client(azure=caller is not None)
     principal = ["local", local_id] if caller is None else ["aad", caller.lower()]
-    if operation == "prepare_exception":
-        return approvals.prepare(principal, scope(service.policy, **args), trust.signer()), None
-    if operation == "prepare_attachment":
-        approved, _ = _original(service, **args)
-        return approvals.prepare(principal, approved, trust.signer()), None
+    kind = "attachment" if attachment else "history"
+    if operation in ("prepare_exception", "prepare_attachment"):
+        approved = _original(service, **args)[0] if attachment else scope(service.policy, **args)
+        return approvals.prepare(principal, approved, operation=kind, purpose=kind), None
     key = args.get("request_id")
     if not isinstance(key, str) or not re.fullmatch("[a-zA-Z0-9_-]{32}", key):
         raise UserError()
-    status, expires = approvals.claim(principal, key, trust.anchors(),
-                                      operation="attachment" if attachment else "history")
+    status, expires = approvals.claim(principal, key, operation=kind, purpose=kind)
     if expires is None:
         return dict(status=status), None
     if attachment:

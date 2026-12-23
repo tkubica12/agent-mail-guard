@@ -1,4 +1,11 @@
 **
+!deploy/
+deploy/*
+!deploy/kit.py
+!approval_kit/
+approval_kit/*
+!approval_kit/*.py
+!approval_kit/LICENSE
 !guard/
 guard/*
 !guard/*.py

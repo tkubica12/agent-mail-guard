@@ -10,10 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from authenticator import GOOGLE, OWNER, GoogleIssuer, TestKey, enrollment, login
-from guard.approval import Approvals, encode
-from guard.enrollment import Trust, enrollment_response
+from approval_kit.proof import encode
+from guard.approval import enrollment_response, trust
 from guard.service import Guard, Policy
-from test_exceptions import REQUEST, fixture, google, owner_decides, post, settings
+from test_exceptions import REQUEST, fixture, google, post, settings
 
 HOUR = 3600
 
@@ -35,11 +35,11 @@ class Enrollment(unittest.TestCase):
         return enrollment_response(json.dumps(fields).encode(), azure=False)
 
     def trust(self):
-        return Trust.configured(Approvals.configured(azure=False), azure=False)
+        return trust(azure=False)
 
     def pinned(self):
         trust = self.trust()
-        return (trust.store.read(trust.key) or {}).get("passkey")
+        return (trust.store.read(trust.key) or {}).get("credential")
 
     def test_only_a_google_confirmed_owner_registration_is_pinned(self):
         now = int(time.time())
@@ -58,7 +58,6 @@ class Enrollment(unittest.TestCase):
             "too old but unexpired": dict(iat=now - 301, exp=now + HOUR),
             "fresh but expired": dict(iat=now - 45, exp=now - 1),
             "issued in the future": dict(iat=int(time.time()) + HOUR),
-            "bound to another mailbox": dict(mailbox="other"),
             "bound to another origin": dict(origin="https://other.example.org"),
         }
         for name, options in variants.items():
@@ -66,6 +65,9 @@ class Enrollment(unittest.TestCase):
                 self.assertEqual(self.sync(login(**options))[0], 403)
         self.assertIsNone(self.trust().store.read(self.trust().key))
         variants.update({
+            "other application": dict(app_id="other"),
+            "other owner": dict(owner="other"),
+            "other audience": dict(audience="other"),
             "signed by another key": dict(google=GoogleIssuer()),
             "changed subject": dict(sub="other-sub"),
             "registration without UV": dict(ceremony=dict(uv=False)),
@@ -110,7 +112,6 @@ class Enrollment(unittest.TestCase):
                 self.assertIsNone(self.pinned())
         self.assertEqual(self.sync(valid)[0], 200)
         self.assertEqual(self.pinned()["credential_id"], encode(OWNER.raw_id))
-        self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
         self.assertFalse(self.provider.calls)
 
     def test_first_pinned_passkey_is_never_replaced(self):
@@ -123,8 +124,8 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(set(key), {"issuer", "credential_id", "public_key"})
         record = self.pinned()
-        self.assertEqual((record["credential_id"], record["sub"], record["email"]),
-                         (encode(OWNER.raw_id), "owner-sub", GOOGLE.email))
+        self.assertEqual(record["credential_id"], encode(OWNER.raw_id))
+        self.assertEqual(self.trust().store.read(self.trust().key)["identity"], ["https://accounts.google.com", "owner-sub"])
         self.assertEqual(self.sync(enrollment(TestKey(), start["issuer"], start["challenge"]))[0], 403)
         self.assertEqual(self.sync(original), (200, key))
         self.assertEqual(self.sync(login()), (200, key))
@@ -139,7 +140,6 @@ class Enrollment(unittest.TestCase):
                 self.assertEqual(self.sync(fields)[0], 200)
             self.assertEqual(self.sync(fields)[0], 429)
             self.assertEqual(keys.call_count, 20)
-            self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
             clock.return_value += 60
             self.assertEqual(self.sync(fields)[0], 200)
         self.assertFalse(self.provider.calls)
@@ -161,16 +161,12 @@ class Enrollment(unittest.TestCase):
                 self.assertEqual((status, result["public_key"]), (200, encode(winner.cose)))
             else:
                 self.assertEqual(status, 403)
-        for key in keys:
-            item = post("prepare_exception", **REQUEST)[1]
-            owner_decides(item["user_code"], key=key)
-            self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"],
-                             "completed" if key is winner else "denied")
+        self.assertEqual(self.trust().anchor()["public_key"], encode(winner.cose))
 
     def test_key_outage_stores_no_proof_and_challenge_expires(self):
         start = self.trust().sync(**login())
         draft = enrollment(OWNER, start["issuer"], start["challenge"])
-        with patch("guard.enrollment.open_request", side_effect=OSError("private")), \
+        with patch("approval_kit.proof.fetch", side_effect=OSError("private")), \
                 self.assertLogs(level="ERROR") as logs:
             self.assertEqual(self.sync(draft), (503, {"error": "Enrollment unavailable."}))
         self.assertNotIn("private", str(logs.output))
@@ -180,19 +176,18 @@ class Enrollment(unittest.TestCase):
         self.assertIsNone(self.pinned())
         self.assertEqual(self.sync(draft)[0], 200)
 
-    def test_mail_claim_never_adopts_shared_registration(self):
-        trust = self.trust()
-        start = trust.sync(**login())
-        proposal = enrollment(OWNER, start["issuer"], start["challenge"])
-        state = trust.approvals
-        state.store.update(state.owner_key, lambda _: dict(proposal=proposal), {})
-        item = post("prepare_exception", **REQUEST)[1]
-        issuer, _ = trust.anchors()
-        review = state.review(item["user_code"], "owner", issuer)
-        state.decide("owner", review["challenge"], True, issuer, OWNER.assertion(review["challenge"]))
-        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "denied")
-        self.assertIsNone(self.pinned())
-        self.assertFalse(self.provider.calls)
+    def test_registration_needs_no_request_mail_or_approval_backend(self):
+        self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="false")
+        del self.env["MAIL_APPROVAL_API_TOKEN_FILE"]
+        with patch("approval_kit.client.fetch") as backend, patch("guard.http.configured") as provider:
+            status, start = self.sync(login())
+            self.assertEqual(status, 200)
+            self.assertEqual(self.sync(enrollment(OWNER, start["issuer"], start["challenge"]))[0], 200)
+            self.assertEqual(post("prepare_exception", **REQUEST)[0], 404)
+            policy = post("policy")[1]
+            self.assertFalse(policy["exceptions"]["enabled"] or policy["attachment_originals"])
+            backend.assert_not_called()
+            provider.assert_not_called()
 
     def test_reset_requires_a_new_enrollment(self):
         start = self.trust().sync(**login())
@@ -205,20 +200,16 @@ class Enrollment(unittest.TestCase):
         self.assertIsNone(self.pinned())
         self.assertEqual(self.sync(enrollment(OWNER, fresh["issuer"], fresh["challenge"]))[0], 200)
 
-    def test_trust_store_must_be_separate(self):
-        self.env.update(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
-                        MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/decisions/")
-        self.assertEqual(post("policy")[0], 200)  # local mode ignores Blob settings
-        with self.assertLogs(level="ERROR") as logs:
-            self.assertEqual(post("policy", "caller")[0], 503)
-            self.assertEqual(post("prepare_exception", "caller", **REQUEST)[0], 503)
-        self.assertIn("Separate approval trust store required", logs.output[0])
-        self.env.pop("MAIL_APPROVAL_TRUST_BLOB_URL")
+    def test_active_storage_and_credential_modes_are_required(self):
+        self.env.update(MAIL_APPROVAL_API_RESOURCE="api://00000000-0000-0000-0000-000000000001")
+        self.assertEqual(post("policy")[0], 200)
         self.assertEqual(post("policy", "caller")[0], 503)
         self.env.update(MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust")
         self.env.pop("MAIL_APPROVAL_TRUST_DB")
         self.assertEqual(post("policy")[0], 503)
         self.assertEqual(post("policy", "caller")[0], 200)
+        self.env.pop("MAIL_APPROVAL_API_RESOURCE")
+        self.assertEqual(post("policy", "caller")[0], 503)
 
 
 if __name__ == "__main__":

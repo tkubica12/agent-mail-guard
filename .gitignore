@@ -1,4 +1,5 @@
 .build/
+/approval_kit/
 .venv/
 __pycache__/
 *.py[cod]

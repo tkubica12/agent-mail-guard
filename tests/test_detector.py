@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from waitress import create_server
 
+from deploy import kit
 from deploy.package import build
 from guard import horizon, native_reader
 from guard.detector import LocalShield, chunks, configured_detector
@@ -95,7 +96,7 @@ class DetectorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch("deploy.package.subprocess.run", install), \
                 patch.object(horizon, "verified", return_value=b"fixture"):
             root = Path(temp)
-            for options in ({}, {"owner": True}, {"horizon": root}):
+            for options in ({}, {"horizon": root}):
                 with self.subTest(options=options):
                     build(root / "app.zip", "unused", **options)
                     with zipfile.ZipFile(root / "app.zip") as archive:
@@ -103,6 +104,8 @@ class DetectorTests(unittest.TestCase):
                         self.assertNotIn(".python_packages/lib/site-packages/bin/tool.exe", archive.namelist())
                         self.assertNotIn(".python_packages/lib/site-packages/.lock", archive.namelist())
                         self.assertIn("guard/__init__.py", archive.namelist())
+                        for name, data in kit.verified().items():
+                            self.assertEqual(archive.read(name), data)
                         self.assertNotIn("guard/native_reader.py", archive.namelist())
                         self.assertFalse(any(name.startswith("converter/") for name in archive.namelist()))
                         if "horizon" in options:
@@ -128,14 +131,13 @@ class DetectorTests(unittest.TestCase):
             policy.write_bytes(b"test only")
             with self.assertRaises(ValueError):
                 build(output, "unused", native_reader=policy)
-            with self.assertRaises(ValueError):
-                build(output, "unused", owner=True, native_reader=policy)
             run.assert_not_called()
             with patch.object(native_reader, "FILTER_SHA256", hashlib.sha256(policy.read_bytes()).hexdigest()), \
                     patch.object(horizon, "verified", return_value=b"fixture"):
                 build(output, "unused", horizon=root, native_reader=policy)
             with zipfile.ZipFile(output) as archive:
                 names = archive.namelist()
+                self.assertIn("approval_kit/LICENSE", names)
                 self.assertIn("converter/packages/reader_only.py", names)
                 self.assertNotIn(".python_packages/lib/site-packages/reader_only.py", names)
                 self.assertNotIn("converter/serve.py", names)
@@ -144,13 +146,23 @@ class DetectorTests(unittest.TestCase):
                 self.assertIn(stamp.encode(), archive.read("guard/__init__.py"))
                 self.assertIn(b"embedded", archive.read("guard/__init__.py"))
 
+    def test_modified_approval_sdk_is_not_packaged(self):
+        sources = kit.verified()
+        with tempfile.TemporaryDirectory() as temp, patch.object(kit, "ROOT", Path(temp)):
+            (Path(temp) / "approval_kit").mkdir()
+            for name, data in sources.items():
+                (Path(temp) / name).write_bytes(data)
+            (Path(temp) / "approval_kit" / "client.py").write_bytes(b"changed")
+            with patch("deploy.package.subprocess.run") as install, self.assertRaises(ValueError):
+                build(Path(temp) / "app.zip", "unused")
+            install.assert_not_called()
+
     def test_private_package_default_survives_missing_assets(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             package = root / "guard.zip"
             with patch("deploy.package.subprocess.run"), patch.object(horizon, "verified", return_value=b"fixture"):
                 build(package, "unused", horizon=root)
-                self.assertRaises(ValueError, build, package, "unused", owner=True, horizon=root)
             with zipfile.ZipFile(package) as archive:
                 for name in archive.namelist():
                     if name.startswith("guard/"):

@@ -116,7 +116,8 @@ hotel reservation. With [historical access](REFERENCE.md#historical-access)
 enabled, you can approve **one search and read** without changing that limit.
 This feature is off by default.
 
-**Set up once, before requesting mail.** Open the [owner site](REFERENCE.md#owner-site-setup)
+**Set up once, before requesting mail.** Open the separate
+[Agent Approval Kit](REFERENCE.md#owner-site-setup) site
 on a device the agent cannot control. Sign in with the designated Google
 account, create a passkey in the device dialog and let Google confirm it.
 Wait for the guard to verify and save it. No request, code or mail access is
@@ -131,13 +132,13 @@ needed, and setup does not enable either kind of exception.
    outside the agent's control, open the bookmarked approval site, sign in
    with the designated owner's Google account and enter the code. Check the
    mailbox, dates, subject filter, message and character limits, and expiry.
-   The site checks the guard's signature before showing the request.
+   Check the application and caller as well as the operation.
 3. **Decide.** Deny the request or approve it once. Each approval requires
    fresh user verification with the owner's passkey, even when already signed
    in. The code only opens the review. The agent has no approval tool. The
    guard pins the first confirmed passkey itself and the site cannot replace
-   it. It verifies both its original request and the owner's passkey signature
-   against its own keys. A stored "approved" status alone grants nothing.
+   it. The guard verifies the signature against its own copy of the request.
+   A stored "approved" status alone grants nothing.
 4. **Collect.** Only the original caller can poll for the result. It can
    receive one filtered batch before the original deadline, with no attachments
    or reusable access token. Other filters, masking, detection and quotas
@@ -151,8 +152,7 @@ IMAP or Gmail via Azure Connector Gateway.
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**
 An agent with a signed-in webmail browser or the ability to change the guard
-can bypass these restrictions. The approval signature check covers the
-decision records, not the guard's trust store or the code, settings or
-deployment packages of the guard and approval site ([limits](REFERENCE.md#decision-verification)).
+can bypass these restrictions. Protect the guard's private store and both
+services' code, settings and deployment packages ([limits](REFERENCE.md#decision-verification)).
 
 [Configuration and API reference](REFERENCE.md) · [MIT license](LICENSE)

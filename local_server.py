@@ -7,7 +7,7 @@ import os
 from http import HTTPStatus
 from pathlib import Path
 
-from guard.enrollment import enrollment_response, local_site_token
+from guard.approval import enrollment_response, local_token
 from guard.http import MAX_REQUEST, ROUTES, dispatch
 
 
@@ -17,9 +17,13 @@ def application(token: bytes):
     local_id = hashlib.sha256(token).hexdigest()
     site = None
     if os.getenv("MAIL_APPROVAL_SITE_TOKEN_FILE"):
-        site = local_site_token(create=True).encode("ascii")
+        site = local_token("MAIL_APPROVAL_SITE_TOKEN_FILE", create=True).encode("ascii")
         if hmac.compare_digest(site, token):
             raise ValueError("Separate site token required")
+    if os.getenv("MAIL_APPROVAL_API_TOKEN_FILE"):
+        backend = local_token("MAIL_APPROVAL_API_TOKEN_FILE").encode("ascii")
+        if hmac.compare_digest(backend, token) or site and hmac.compare_digest(backend, site):
+            raise ValueError("Separate approval API token required")
 
     def handle(env):
         auth = env.get("HTTP_AUTHORIZATION", "").encode("utf-8")
@@ -60,5 +64,5 @@ if __name__ == "__main__":
     for key in ("IMAP_USER", "IMAP_PASSWORD"):
         if key + "_FILE" in os.environ:
             os.environ[key] = Path(os.environ[key + "_FILE"]).read_text(encoding="utf-8").rstrip("\r\n")
-    serve(application(token), host=os.getenv("MAIL_BIND", "127.0.0.1"), port=8080,
+    serve(application(token), host=os.getenv("MAIL_BIND", "127.0.0.1"), port=int(os.getenv("MAIL_PORT", "8080")),
           max_request_body_size=MAX_REQUEST, expose_tracebacks=False, log_socket_errors=False)

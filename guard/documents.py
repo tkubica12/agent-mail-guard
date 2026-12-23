@@ -15,7 +15,6 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 from . import NATIVE_READER_SHA256
-from .approval import digest
 from .azure import managed_identity_token, open_request
 from .model import NotFound, UserError
 from .numbers import number_spans
@@ -39,6 +38,10 @@ TYPES = {
 
 def valid_id(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def digest(fields):
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
 def batch_size(ids):
@@ -116,7 +119,8 @@ def convert(raw, kind, member):
         protected = [Path(__file__).resolve()]
         protected.extend(Path(os.environ[key]).resolve() for key in (
             "MAIL_TOKEN_FILE", "IMAP_USER_FILE", "IMAP_PASSWORD_FILE", "MAIL_PROMPT_TOKEN_FILE",
-            "MAIL_QUOTA_DB", "MAIL_APPROVAL_DB") if key in os.environ)
+            "MAIL_QUOTA_DB", "MAIL_APPROVAL_TRUST_DB", "MAIL_APPROVAL_SITE_TOKEN_FILE",
+            "MAIL_APPROVAL_API_TOKEN_FILE") if key in os.environ)
         if (packages.name in ("site-packages", "dist-packages") or any(p.is_relative_to(packages) for p in protected)
                 or not all((packages / module / "__init__.py").is_file() for module in ("defusedxml", "pdfplumber"))):
             raise ValueError("Use a reader-only dependency directory")

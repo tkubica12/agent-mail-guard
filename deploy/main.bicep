@@ -34,15 +34,21 @@ param dailyBytes int = 0
 @minValue(0)
 @maxValue(36500)
 param maxAgeDays int = 0
-@description('Empty disables owner approvals for history and originals. Set after deploying the owner site.')
+@description('Dedicated HTTPS origin of Agent Approval Kit, without a trailing slash.')
 param approvalOrigin string = ''
-@description('OAuth client ID of the owner site\'s Google sign-in. Required with approvalOrigin.')
+@description('Application, audience and owner aliases must match the Kit configuration.')
+param approvalAppId string = ''
+param approvalAudience string = ''
+param approvalOwner string = ''
+@description('Dedicated Kit API registration GUID or api://GUID for Guard managed identity tokens. Not needed for enrollment.')
+param approvalApiResource string = ''
+@description('OAuth client ID of the Kit Google sign-in.')
 param approvalGoogleClientId string = ''
 @description('The only Google account that can enroll the owner passkey. Required with approvalOrigin.')
 param approvalOwnerEmail string = ''
-@description('Object ID of the separate owner site managed identity. Never a mail caller.')
+@description('Object ID of the separate Kit managed identity. Never a mail caller.')
 param approvalSiteObjectId string = ''
-@description('Client ID of the separate owner site managed identity.')
+@description('Client ID of the separate Kit managed identity.')
 param approvalSiteClientId string = ''
 @description('Leave off during enrollment. Requires approvalOrigin and a nonzero maxAgeDays.')
 param historicalAccess bool = false
@@ -76,7 +82,7 @@ resource counters 'Microsoft.Storage/storageAccounts/blobServices/containers@202
   properties: { publicAccess: 'None' }
 }
 
-// Issuance key and pinned owner passkey. Never grant the owner site access here.
+// Guard-only anchors and single-use state. No Kit access.
 resource trust 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
   name: '${storage.name}/default/mail-guard-trust'
   properties: { publicAccess: 'None' }
@@ -99,7 +105,10 @@ var providerSettings = backend == 'gmail' ? [
   { name: 'IMAP_PASSWORD_SECRET', value: 'imap-password' }
 ]
 
-var enrollment = !empty(approvalOrigin) && !empty(approvalSiteClientId) && !empty(approvalSiteObjectId)
+var site = !empty(approvalOrigin) && !empty(approvalSiteClientId) && !empty(approvalSiteObjectId)
+var owner = !empty(approvalGoogleClientId) && !empty(approvalOwnerEmail) && !empty(approvalOwner)
+var enrollment = site && owner && !empty(approvalAppId) && !empty(approvalAudience)
+var approvals = enrollment && !empty(approvalApiResource)
 
 resource app 'Microsoft.Web/sites@2024-04-01' = {
   name: name
@@ -139,17 +148,20 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         ],
         !nativeReader && (empty(converterUrl) || empty(converterResource)) ? [] : [
           { name: 'MAIL_ATTACHMENT_PREVIEWS', value: string(attachmentPreviews) }
-          { name: 'MAIL_ATTACHMENT_ORIGINALS', value: string(attachmentOriginals && !empty(approvalOrigin)) }
+          { name: 'MAIL_ATTACHMENT_ORIGINALS', value: string(attachmentOriginals && approvals) }
         ],
-        empty(approvalOrigin) ? [] : [
+        !enrollment ? [] : [
           { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
-          { name: 'MAIL_APPROVAL_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-approvals' }
+          { name: 'MAIL_APPROVAL_APP_ID', value: approvalAppId }
+          { name: 'MAIL_APPROVAL_AUDIENCE', value: approvalAudience }
+          { name: 'MAIL_APPROVAL_OWNER', value: approvalOwner }
           { name: 'MAIL_APPROVAL_TRUST_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-trust' }
           { name: 'MAIL_APPROVAL_GOOGLE_CLIENT_ID', value: approvalGoogleClientId }
           { name: 'MAIL_APPROVAL_OWNER_EMAIL', value: approvalOwnerEmail }
           { name: 'MAIL_APPROVAL_SITE_OBJECT_ID', value: approvalSiteObjectId }
         ],
-        !historicalAccess || empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
+        !approvals ? [] : [{ name: 'MAIL_APPROVAL_API_RESOURCE', value: approvalApiResource }],
+        !historicalAccess || !approvals || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }
           { name: 'MAIL_EXCEPTION_MAX_DAYS', value: string(exceptionMaxDays) }
           { name: 'MAIL_EXCEPTION_MAX_RESULTS', value: string(exceptionMaxResults) }

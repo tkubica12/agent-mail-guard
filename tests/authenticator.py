@@ -1,7 +1,6 @@
 """Synthetic software authenticator and Google issuer: real signatures, no device or account."""
 
 import hashlib
-import io
 import json
 import secrets
 import time
@@ -12,7 +11,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from webauthn.helpers import bytes_to_base64url as encode
 
-from guard.enrollment import GOOGLE_KEYS, login_nonce, nonce
+from approval_kit.proof import GOOGLE_KEYS, enrollment_nonce, login_nonce
 
 
 def sha(data):
@@ -69,21 +68,21 @@ class GoogleIssuer:
         claims = {k: v for k, v in claims.items() if v is not None}
         return jwt.encode(claims, self.private, algorithm="RS256", headers={"kid": "synthetic"})
 
-    def serve(self, req, timeout):
-        assert req.full_url == GOOGLE_KEYS and req.get_method() == "GET"
-        return io.BytesIO(json.dumps(self.jwks()).encode())
+    def serve(self, url):
+        assert url == GOOGLE_KEYS
+        return self.jwks()
 
 
-def login(*, origin="https://owner.example.org", mailbox="sample", **claims):
+def login(*, origin="https://owner.example.org", **claims):
     challenge = encode(secrets.token_bytes(32))
-    return dict(challenge=challenge, id_token=GOOGLE.token(login_nonce(origin, mailbox, challenge), **claims))
+    return dict(challenge=challenge, id_token=GOOGLE.token(login_nonce(origin, challenge), **claims))
 
 
-def enrollment(key, issuer, challenge, *, origin="https://owner.example.org", mailbox="sample", google=None,
-               ceremony=None, **claims):
-    """What the site sends directly to the guard to confirm a registration."""
-    credential_id, public_key = encode(key.raw_id), encode(key.cose)
-    token = (google or GOOGLE).token(nonce(origin, mailbox, issuer, credential_id, public_key, challenge), **claims)
+def enrollment(key, issuer, challenge, *, origin="https://owner.example.org", audience="agent-mail-guard",
+               app_id="mail-guard", owner="owner", google=None, ceremony=None, **claims):
+    credential = dict(credential_id=encode(key.raw_id), public_key=encode(key.cose))
+    nonce = enrollment_nonce([origin, audience, app_id, owner], issuer, credential, challenge)
+    token = (google or GOOGLE).token(nonce, **claims)
     registration = json.loads(key.response(challenge, enroll=True, **(ceremony or {})))
     return dict(challenge=challenge, registration=registration, id_token=token)
 

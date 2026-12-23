@@ -1,20 +1,27 @@
 import json
 import os
+import secrets
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from authenticator import GOOGLE, OWNER, enrollment, login
-from guard.approval import Approvals, Unavailable
-from guard.enrollment import Trust
+from flask import Flask
+
+from approval_kit import SlowDown, Unavailable
+from authenticator import GOOGLE, OWNER, GoogleIssuer, enrollment, login, sha
+from guard.approval import trust
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import BODY, ImapBackend
 from guard.model import Attachment, Message
 from guard.service import Guard, Policy
+from kit.api import decide, review, routes
+from kit.policy import Policy as KitPolicy
+from kit.store import SQLiteStore, State
 from test_policy import Fake, PAN
 from test_providers import Mailbox, sample
 from test_quota import Blob
@@ -32,37 +39,77 @@ def fixture():
 
 
 def settings(folder):
-    return dict(MAIL_APPROVAL_DB=str(Path(folder) / "approval.sqlite"),
-                MAIL_APPROVAL_TRUST_DB=str(Path(folder) / "trust.sqlite"), MAIL_APPROVAL_ORIGIN=ORIGIN,
+    api = Path(folder) / "api"
+    api.write_text(secrets.token_urlsafe(), encoding="ascii")
+    return dict(MAIL_APPROVAL_TRUST_DB=str(Path(folder) / "trust.sqlite"), MAIL_APPROVAL_ORIGIN=ORIGIN,
+                MAIL_APPROVAL_APP_ID="mail-guard", MAIL_APPROVAL_AUDIENCE="agent-mail-guard",
+                MAIL_APPROVAL_OWNER="owner", MAIL_APPROVAL_API_TOKEN_FILE=str(api),
+                MAIL_APPROVAL_SITE_TOKEN_FILE=str(Path(folder) / "site"),
                 MAIL_MAILBOX_ID="sample", MAIL_BACKEND="imap", MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true",
                 MAIL_APPROVAL_GOOGLE_CLIENT_ID=GOOGLE.client, MAIL_APPROVAL_OWNER_EMAIL=GOOGLE.email)
 
 
 def google():
-    """Serve the synthetic Google keys to the guard; nothing leaves the process."""
-    return patch("guard.enrollment.open_request", side_effect=GOOGLE.serve)
+    return patch("approval_kit.proof.fetch", side_effect=GOOGLE.serve)
 
 
-def anchors(azure=False):
-    state = Approvals.configured(azure=azure)
-    issuer, key = Trust.configured(state, azure=azure).anchors()
-    return state, key, issuer
+def registry(api_token, enrollment_token):
+    operations = Path(__file__).resolve().parents[1] / "deploy" / "operations.json"
+    resource = dict(type="mailbox", id="sample", owner="owner",
+                    operations=json.loads(operations.read_text(encoding="utf-8")))
+    app = dict(audience="agent-mail-guard", token_sha256=sha(api_token.encode()).hex(),
+               enrollment_url="http://127.0.0.1:8080/api/owner_enrollment", enrollment_token=enrollment_token,
+               resources=[resource])
+    return dict(users={"owner": {"email": GOOGLE.email}}, apps={"mail-guard": app})
 
 
-def enroll(key=OWNER, *, azure=False):
-    trust = Trust.configured(Approvals.configured(azure=azure), azure=azure)
-    start = trust.sync(**login())
-    trust.sync(**enrollment(key, start["issuer"], start["challenge"]))
+class Kit:
+    """Exercise the Kit API and decision logic with separate stores, without a network."""
 
+    def __init__(self, case, folder, entra=None):
+        self.token = Path(os.environ["MAIL_APPROVAL_API_TOKEN_FILE"]).read_text("ascii")
+        config = registry(self.token, secrets.token_urlsafe())
+        if entra:
+            entry = config["apps"]["mail-guard"]
+            del entry["token_sha256"], entry["enrollment_token"]
+            entry.update(entra=entra, enrollment_resource="api://00000000-0000-0000-0000-000000000005",
+                         enrollment_url="https://guard.example.org/api/owner_enrollment")
+        self.policy = KitPolicy(ORIGIN, config, azure=bool(entra))
+        self.state = State(SQLiteStore(str(Path(folder) / "kit.sqlite")))
+        self.session = dict(app="mail-guard", owner="owner")
+        self.app = Flask(__name__)
+        self.app.register_blueprint(routes(self.policy, self.state))
+        self.app.register_error_handler(Unavailable, lambda exc: ({"error": "invalid"}, 403))
+        self.fetch = case.enterContext(patch("approval_kit.client.fetch", side_effect=self.call))
 
-def owner_decides(user_code, allow=True, *, azure=False, key=OWNER):
-    """The owner site's role: enroll on first use, review the code, then deny or store a signed approval."""
-    state, pinned, issuer = anchors(azure)
-    if not pinned:
-        enroll(key, azure=azure)
-    review = state.review(user_code, "owner", issuer)
-    state.decide("owner", review["challenge"], allow, issuer, key.assertion(review["challenge"]) if allow else None)
-    return review
+    def call(self, url, *, data, headers, status):
+        assert url.startswith(ORIGIN + "/access/")
+        response = self.app.test_client().open(url, method="GET" if data is None else "POST", data=data, headers=headers)
+        if response.status_code != status:
+            raise Unavailable()
+        return response.json
+
+    def enroll(self, azure=False):
+        authority = trust(azure=azure)
+        start = authority.sync(**login())
+        if "challenge" in start:
+            authority.sync(**enrollment(OWNER, start["issuer"], start["challenge"]))
+        pin = dict(email=GOOGLE.email, credential=authority.anchor())
+        self.state.run(lambda data, now: data["pins"].update({self.policy.pin_key("mail-guard", "owner"): pin}))
+
+    def review(self, code):
+        return self.state.run(lambda data, now: review(self.policy, data, now, self.session, "sid", code))
+
+    def finish(self, challenge, allow):
+        assertion = OWNER.assertion(challenge) if allow else None
+        self.state.run(lambda data, now: decide(self.policy, data, now, self.session, "sid", challenge, assertion, allow))
+
+    def decide(self, code, allow=True, azure=False):
+        if not self.state.store.read("installation")["pins"]:
+            self.enroll(azure)
+        evaluation, _, challenge = self.review(code)
+        self.finish(challenge, allow)
+        return evaluation["context"]["authorization_details"][0]["parameters"]
 
 
 class Historical(unittest.TestCase):
@@ -70,6 +117,7 @@ class Historical(unittest.TestCase):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.env = self.enterContext(patch.dict(os.environ, settings(self.tmp), clear=True))
         self.enterContext(google())
+        self.kit = Kit(self, self.tmp)
         self.provider = fixture()
         self.detector = None
         self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(
@@ -84,7 +132,7 @@ class Historical(unittest.TestCase):
         return item
 
     def decide(self, item, allow=True, azure=False):
-        owner_decides(item["user_code"], allow, azure=azure)
+        self.kit.decide(item["user_code"], allow, azure=azure)
         return dict(request_id=item["request_id"])
 
     def test_no_implicit_request_or_broader_rights(self):
@@ -94,7 +142,8 @@ class Historical(unittest.TestCase):
         self.assertEqual(post("attachments", message_id="old")[0], 422)
         self.assertEqual(post("read", message_id="old")[0], 422)
         self.assertIn("60 days", post("search", query="Pobyt")[1]["scope_note"])
-        self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
+        self.assertFalse(Path(self.env["MAIL_APPROVAL_TRUST_DB"]).exists())
+        self.kit.fetch.assert_not_called()
         self.env["MAIL_EXCEPTIONS"] = "false"
         self.assertEqual(post("prepare_exception", **REQUEST)[0], 404)
         self.assertEqual(post("exception_status", request_id="x")[0], 404)
@@ -106,7 +155,8 @@ class Historical(unittest.TestCase):
                         dict(end_date="2099-01-01"), dict(max_results=11), dict(max_results=True),
                         dict(subject=""), dict(subject='X" OR in:anywhere'), dict(subject="a\nb"), dict(subject="--")):
             self.assertEqual(post("prepare_exception", **{**REQUEST, **changes})[0], 422)
-        for extra in ("query", "caller", "mailbox", "max_days", "max_chars", "include_attachments"):
+        for extra in ("query", "caller", "mailbox", "max_days", "max_chars", "include_attachments",
+                      "owner", "purpose", "app_id", "audience", "operation"):
             self.assertEqual(post("prepare_exception", **REQUEST, **{extra: "agent"})[0], 400)
         self.env.update(MAIL_EXCEPTION_MAX_RESULTS="20", MAIL_EXCEPTION_MAX_DAYS="180", MAIL_MAX_RESULTS="22")
         limits = post("policy")[1]["exceptions"]
@@ -119,30 +169,32 @@ class Historical(unittest.TestCase):
         self.assertEqual(self.provider.calls, [('after:2023-04-30 before:2023-10-02 subject:"Pobyt"', 20, "")])
 
     def test_dedup_rate_and_attempt_budget(self):
+        self.kit.enroll()
         item = self.prepare()
         self.assertEqual(self.prepare(), item)
         self.assertEqual(post("prepare_exception", **{**REQUEST, "subject": "Different"})[0], 409)
         key = dict(request_id=item["request_id"])
         self.assertEqual(post("exception_status", **key), (200, {"status": "pending"}))
         self.assertEqual(post("exception_status", **key)[0], 429)
-        state, _, issuer = anchors()
         for _ in range(5):
-            self.assertRaises(Unavailable, state.review, "00000000", "owner", issuer)
-        self.assertRaises(Unavailable, state.review, item["user_code"], "owner", issuer)
-        self.assertEqual(post("exception_status", **key)[1], {"status": "denied"})
-        for _ in range(2):
-            self.decide(self.prepare(), False)
-        self.assertEqual(post("prepare_exception", **REQUEST)[0], 429)
+            self.assertIsNone(self.kit.review("00000000"))
+        self.assertRaises(SlowDown, self.kit.review, item["user_code"])
+        with patch("time.time", return_value=time.time() + 61):
+            self.decide(item, False)
+            self.assertEqual(post("exception_status", **key)[1], {"status": "denied"})
+            for _ in range(2):
+                denied = self.decide(self.prepare(), False)
+                self.assertEqual(post("exception_status", **denied)[1], {"status": "denied"})
+            self.assertEqual(post("prepare_exception", **REQUEST)[0], 429)
         self.assertFalse(self.provider.calls)
 
     def test_expiry_before_decision_before_claim_and_after_read(self):
-        with patch("time.time", return_value=1800000000) as clock:
+        self.kit.enroll()
+        with patch("time.time", return_value=int(time.time())) as clock:
             item = self.prepare()
-            state, _, issuer = anchors()
-            review = state.review(item["user_code"], "owner", issuer)
+            _, _, challenge = self.kit.review(item["user_code"])
             clock.return_value += 300
-            self.assertRaises(Unavailable, state.decide, "owner", review["challenge"], True, issuer,
-                              OWNER.assertion(review["challenge"]))
+            self.assertRaises(Unavailable, self.kit.finish, challenge, True)
             key = self.decide(self.prepare())
             clock.return_value += 300
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
@@ -158,12 +210,29 @@ class Historical(unittest.TestCase):
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
 
     def test_blob_caller_mailbox_and_concurrent_claim(self):
-        self.env.update(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
+        tenant, audience, app, oid = [f"00000000-0000-0000-0000-00000000000{i}" for i in range(1, 5)]
+        ids = dict(tenant_id=tenant, audience=audience, client_id=app, object_id=oid)
+        self.kit = Kit(self, self.tmp, entra=ids)
+        self.env.update(MAIL_APPROVAL_API_RESOURCE="api://" + audience,
                         MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust")
+        authority = "https://login.microsoftonline.com/" + tenant
+        issuer = GoogleIssuer()
+        token = issuer.token(None, iss=authority + "/v2.0", ver="2.0", tid=tenant, aud=audience, azp=app, oid=oid)
+
+        def keys(url):
+            if url == authority + "/discovery/v2.0/keys":
+                return issuer.jwks()
+            return GOOGLE.serve(url)
+
         remote = Blob()
-        with patch("guard.quota.managed_identity_token", return_value="synthetic"), \
+        with patch("guard.approval.managed_identity_token", return_value=token) as identity, \
+                patch("approval_kit.proof.fetch", side_effect=keys), \
+                patch("guard.quota.managed_identity_token", return_value="synthetic"), \
                 patch("guard.quota.open_request", side_effect=remote):
+            self.assertEqual(post("policy", "first")[0], 200)
+            identity.assert_not_called()
             item = self.prepare("first")
+            identity.assert_called_with(self.env["MAIL_APPROVAL_API_RESOURCE"])
             self.assertEqual(post("prepare_exception", "second", **REQUEST)[0], 409)
             key = self.decide(item, azure=True)
             self.assertEqual(post("exception_status", "second", **key)[0], 404)
@@ -173,7 +242,8 @@ class Historical(unittest.TestCase):
             with ThreadPoolExecutor(4) as pool:
                 outcomes = list(pool.map(lambda _: post("exception_status", "FIRST", **key), range(8)))
             self.assertEqual(sum("emails" in payload for _, payload in outcomes), 1)
-            self.assertEqual(sum(payload == {"status": "consumed"} for _, payload in outcomes), 7)
+            self.assertEqual(sum(status == 429 or payload == {"status": "consumed"} for status, payload in outcomes), 7)
+            self.assertEqual(post("exception_status", "first", **key), (200, {"status": "consumed"}))
             self.assertEqual(len(self.provider.calls), 1)
             self.assertNotIn("Order 42", str(remote.data))
             self.assertNotIn(REQUEST["subject"], str(remote.data))
@@ -224,6 +294,7 @@ class Historical(unittest.TestCase):
     def test_imap_checks_utc_before_loading_and_gmail_never_requests_files(self):
         self.provider = ImapBackend()
         mailbox = Mailbox(sample().as_bytes())
+        self.kit.enroll()
         with patch("time.time", return_value=2000000000), \
                 patch.object(self.provider, "_connect", return_value=nullcontext(mailbox)):
             key = self.decide(self.prepare(start_date="2031-01-31", end_date="2031-02-01", subject="knihy"))

@@ -19,7 +19,7 @@ from waitress import create_server
 import function_app
 import local_server
 import mail_reader
-from guard.enrollment import local_site_token
+from guard.approval import local_token
 from guard.http import ROUTES, dispatch
 from guard.model import Message, NotFound, SearchPage, SyncPage
 from guard.service import Guard, Policy
@@ -148,9 +148,11 @@ class Hosts(unittest.TestCase):
             no_site = local_server.application(token.encode())
             os.environ["MAIL_APPROVAL_SITE_TOKEN_FILE"] = str(Path(tmp) / "site-token")
             app = local_server.application(token.encode())
-            site = local_site_token()
+            site = local_token("MAIL_APPROVAL_SITE_TOKEN_FILE")
             self.assertNotEqual(token, site)
             self.assertRaises(ValueError, local_server.application, site.encode())
+            with patch.dict(os.environ, MAIL_APPROVAL_API_TOKEN_FILE=os.environ["MAIL_APPROVAL_SITE_TOKEN_FILE"]):
+                self.assertRaises(ValueError, local_server.application, token.encode())
 
             def send(host, auth, route="owner_enrollment", **changes):
                 env = dict(REQUEST_METHOD="POST", PATH_INFO="/api/" + route, REMOTE_ADDR="127.0.0.1",
