@@ -19,8 +19,7 @@ dl { display: grid; grid-template-columns: 41% 1fr; border-top: 2px solid var(--
 dt, dd { padding: .7rem 0; border-bottom: 1px solid var(--rule); }
 dt, small, #status { font-size: .92rem; color: #435d63; }
 dd { min-width: 0; margin: 0; font-weight: 650; }
-dd, pre, h1 { overflow-wrap: anywhere; }
-pre { white-space: pre-wrap; }
+dd, h1 { overflow-wrap: anywhere; }
 small { display: block; font-weight: 400; }
 time { font-variant-numeric: tabular-nums; }
 label { font-weight: 600; }
@@ -38,6 +37,7 @@ button:hover { background: #dfebeb; }
 .actions form { flex: 1 0 auto; }
 .actions button, main > form button { width: 100%; }
 #status:empty { margin: 0; }
+.notice { margin-top: 0; padding: .6rem .8rem; border-left: 4px solid var(--ink); background: #e3efed; }
 footer { border-top: 1px solid var(--rule); padding-top: .5rem; }
 footer button { border: none; background: none; padding-inline: 0; }
 @media (max-width: 32rem) {

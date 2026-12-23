@@ -27,7 +27,7 @@ from guard.http import dispatch
 from guard.imap import ImapBackend, _encode_id
 from guard.model import Attachment, Message, NotFound
 from guard.service import Guard, Policy
-from test_exceptions import REQUEST, owner_decides, post, settings
+from test_exceptions import REQUEST, google, owner_decides, post, settings
 from test_policy import Fake, PAN, RC
 from test_providers import Mailbox
 
@@ -405,6 +405,7 @@ class Original(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.env = self.enterContext(patch.dict(os.environ, settings(temp), clear=True))
+        self.enterContext(google())
         self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="true")
         self.g = sample_guard(("same.csv", CSV), ("same.csv", b"other,private\nitem,2"))
         self.detector = None

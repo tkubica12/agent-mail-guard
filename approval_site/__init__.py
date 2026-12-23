@@ -1,56 +1,54 @@
-"""Owner-only WSGI application. Do not mount it inside the agent API."""
+"""Owner site: Google sign-in, one-time passkey enrollment and per-request decisions.
 
-import hashlib
+It writes only to the shared decision store. The guard pins the passkey and
+verifies every decision with its own anchors; nothing here grants access.
+"""
+
 import hmac
 import json
 import logging
 import os
-import re
 import secrets
 import time
 from datetime import date, timedelta
-from urllib.parse import urlsplit
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from flask import Flask, abort, redirect, render_template, request, session
 from webauthn import (
-    generate_authentication_options, generate_registration_options, options_to_json,
-    verify_authentication_response, verify_registration_response,
+    generate_authentication_options, generate_registration_options, options_to_json, verify_authentication_response,
 )
-from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
 from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import (
-    AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor, UserVerificationRequirement,
+    AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor, ResidentKeyRequirement, UserVerificationRequirement,
 )
 from werkzeug.exceptions import HTTPException
 
-from guard.approval import Approvals, Unavailable, digest, issuer_key, passkey, timestamp
-from .oidc import Google
+from guard.approval import Approvals, Unavailable, decode, digest, encode, passkey, timestamp
+from guard.enrollment import MAX_PROPOSAL, PROPOSAL_TTL, nonce, registered, registration_json, settings
+from .oidc import RETRY, Google
 
 UV = UserVerificationRequirement.REQUIRED
 
 
+def session_key(secret, origin, mailbox):
+    """Cookie signing key derived from the Google client secret."""
+    info = json.dumps(["agent-mail-guard/session/v1", origin, mailbox]).encode()
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(secret.encode()).hex()
+
+
 def create_app():
-    bootstrap = os.getenv("APPROVAL_BOOTSTRAP_SHA256")
-    approvals = Approvals.configured(azure=bool(os.getenv("MAIL_APPROVAL_BLOB_URL")),
-                                     issuer=None if bootstrap else issuer_key(private=False))
-    origin = approvals.origin
-    rp = urlsplit(origin).hostname
-    google = Google(origin, os.environ["GOOGLE_CLIENT_ID"], os.environ["GOOGLE_CLIENT_SECRET"],
-                    os.environ["GOOGLE_OWNER_SUB"])
-    secret = os.environ["APPROVAL_SESSION_KEY"]
-    cred = os.getenv("APPROVAL_CREDENTIAL_ID")
-    public = os.getenv("APPROVAL_PUBLIC_KEY")
-    if len(secret) < 32 or (bootstrap and (cred or public or not re.fullmatch("[0-9a-f]{64}", bootstrap))):
-        raise ValueError("Invalid session or enrollment configuration")
-    if not bootstrap:
-        if not cred or not public:
-            raise ValueError("Configure a pinned passkey or an isolated enrollment")
-        key_id, public_key = passkey(cred, public)
-    identity = digest([origin, approvals.mailbox, google.subject, google.client, cred, public, bootstrap])
+    approvals = Approvals.configured(azure=bool(os.getenv("MAIL_APPROVAL_BLOB_URL")))
+    origin, rp, mailbox = approvals.origin, approvals.rp, approvals.mailbox
+    client, email = settings()
+    google = Google(origin, client, os.environ["GOOGLE_CLIENT_SECRET"], email)
+    identity = digest([origin, mailbox, client, email])
     app = Flask(__name__, static_folder=None)
-    app.config.update(SECRET_KEY=secret, SESSION_COOKIE_NAME="__Host-approval", SESSION_COOKIE_SECURE=True,
-                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", SESSION_REFRESH_EACH_REQUEST=False,
-                      PERMANENT_SESSION_LIFETIME=timedelta(minutes=10), MAX_CONTENT_LENGTH=65536)
+    app.config.update(SECRET_KEY=session_key(google.secret, origin, mailbox), SESSION_COOKIE_NAME="__Host-approval",
+                      SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                      SESSION_REFRESH_EACH_REQUEST=False, PERMANENT_SESSION_LIFETIME=timedelta(minutes=10),
+                      MAX_CONTENT_LENGTH=65536)
 
     def owner():
         return session.get("owner") == identity and session.get("until", 0) > time.time()
@@ -59,6 +57,29 @@ def create_app():
         lang = session.get("lang", "cs")
         return render_template("page.html", lang=lang, t=lambda cs, en: cs if lang == "cs" else en,
                                view=view, signed_in=owner(), **kwargs)
+
+    def shared():
+        """State the guard publishes, plus a pending enrollment. Advisory: anyone with store access can change it."""
+        state = approvals.store.read(approvals.owner_key)
+        return state if isinstance(state, dict) else {}
+
+    def issuer(state):
+        try:
+            return Ed25519PublicKey.from_public_bytes(decode(state["issuer"]))
+        except (KeyError, TypeError, ValueError):
+            raise Unavailable() from None
+
+    def credential(state):
+        """The pinned passkey, else a confirmed enrollment the guard has not pinned yet."""
+        pinned, proposal = state.get("passkey"), state.get("proposal")
+        if isinstance(pinned, dict):
+            found = pinned
+        elif (isinstance(proposal, dict) and "id_token" in proposal and proposal.get("issuer") == state.get("issuer")
+              and type(proposal.get("created")) is int and proposal["created"] > time.time() - PROPOSAL_TTL):
+            found = proposal
+        else:
+            return None
+        return passkey(found.get("credential_id"), found.get("public_key"))
 
     @app.before_request
     def protect():
@@ -75,7 +96,8 @@ def create_app():
             "Cache-Control": "no-store", "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY", "Strict-Transport-Security": "max-age=31536000",
             "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
-                                       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                                       "form-action 'self' https://accounts.google.com; frame-ancestors 'none'; "
+                                       "base-uri 'none'",
         })
         return response
 
@@ -98,7 +120,18 @@ def create_app():
             session["lang"] = request.accept_languages.best_match(["cs", "en"], "cs")
         if not owner():
             return page("login")
-        return page("setup" if bootstrap else "code")
+        state = shared()
+        if "issuer" not in state:
+            return page("waiting")
+        if credential(state) is None:
+            options = generate_registration_options(
+                rp_id=rp, rp_name="Agent Mail Guard", user_id=bytes.fromhex(digest([origin, mailbox])),
+                user_name=email, user_display_name=f"{email} · {mailbox}", challenge=secrets.token_bytes(32),
+                authenticator_selection=AuthenticatorSelectionCriteria(
+                    resident_key=ResidentKeyRequirement.REQUIRED, user_verification=UV))
+            session.update(enroll=encode(options.challenge), enroll_until=time.time() + 300)
+            return page("enroll", options=json.loads(options_to_json(options)))
+        return page("code", enrolled=session.pop("enrolled", False))
 
     @app.get("/static/<asset>")
     def asset(asset):
@@ -120,9 +153,34 @@ def create_app():
     @app.get("/callback")
     def callback():
         flow = session.pop("flow", None)
-        if not google.verify(flow, request.args.get("state", ""), request.args.get("code", "")):
+        if (flow and flow["silent"] and request.args.get("error") in RETRY
+                and hmac.compare_digest(flow["state"].encode(), request.args.get("state", "").encode())):
+            retry, url = google.start(flow["nonce"], purpose=flow["purpose"])
+            session["flow"] = dict(retry, challenge=flow.get("challenge"))
+            return redirect(url)
+        pinned = shared().get("passkey")
+        sub = session.get("sub") if flow and flow["purpose"] == "enroll" else (
+            pinned.get("sub") if isinstance(pinned, dict) else None)
+        verified = google.verify(flow, request.args.get("state", ""), request.args.get("code", ""), sub=sub)
+        if verified is None:
             abort(403)
-        session.update(owner=identity, until=time.time() + 600, sid=secrets.token_urlsafe(), csrf=secrets.token_urlsafe())
+        token, claims = verified
+        if flow["purpose"] == "login":
+            session.update(owner=identity, sub=claims["sub"], until=time.time() + 600, sid=secrets.token_urlsafe(),
+                           csrf=secrets.token_urlsafe())
+            return redirect("/", 303)
+        if not owner():
+            abort(403)
+
+        def confirm(state):
+            state = state if isinstance(state, dict) else {}
+            proposal = state.get("proposal")
+            if state.get("passkey") or not isinstance(proposal, dict) or proposal.get("challenge") != flow["challenge"]:
+                raise Unavailable()
+            return dict(state, proposal=dict(proposal, id_token=token))
+
+        approvals.store.update(approvals.owner_key, confirm, {})
+        session["enrolled"] = True
         return redirect("/", 303)
 
     @app.post("/logout")
@@ -130,77 +188,79 @@ def create_app():
         session.clear()
         return redirect("/", 303)
 
-    if bootstrap:
-        # Enrollment produces public material for an administrator. There is no
-        # API to install it, and no decision route in this mode.
-        @app.post("/setup")
-        def setup():
-            provided = request.form.get("secret", "")
-            if len(provided) < 32 or not hmac.compare_digest(hashlib.sha256(provided.encode()).hexdigest(), bootstrap):
-                abort(403)
-            options = generate_registration_options(
-                rp_id=rp, rp_name="Agent Mail Guard", user_name=approvals.mailbox,
-                authenticator_selection=AuthenticatorSelectionCriteria(user_verification=UV))
-            session.update(enroll=bytes_to_base64url(options.challenge), enroll_until=time.time() + 120)
-            return page("register", options=json.loads(options_to_json(options)))
+    @app.post("/register")
+    def register():
+        challenge = session.pop("enroll", None)
+        if not challenge or session.pop("enroll_until", 0) <= time.time():
+            abort(403)
+        try:
+            registration = registration_json(json.loads(request.form.get("credential", "")))
+        except ValueError:
+            raise Unavailable() from None
+        found = registration and registered(registration, challenge, origin, rp)
+        if not found:
+            raise Unavailable()
+        public = shared().get("issuer")
+        proposal = dict(issuer=public, challenge=challenge, registration=registration, credential_id=found[0],
+                        public_key=found[1], created=int(time.time()))
+        if not isinstance(public, str) or len(json.dumps(proposal)) > MAX_PROPOSAL - 4096:
+            raise Unavailable()  # leaves room for Google's ID token
 
-        @app.post("/register")
-        def register():
-            challenge = session.pop("enroll", None)
-            if not challenge or session.pop("enroll_until", 0) <= time.time():
-                abort(403)
-            result = verify_registration_response(
-                credential=request.form["credential"], expected_challenge=base64url_to_bytes(challenge),
-                expected_origin=origin, expected_rp_id=rp, require_user_verification=True)
-            credential = bytes_to_base64url(result.credential_id)
-            public_key = bytes_to_base64url(result.credential_public_key)
-            try:
-                passkey(credential, public_key)  # Display only what both services accept when pinned.
-            except ValueError:
-                raise Unavailable() from None
-            return page("keys", credential=credential, public_key=public_key)
+        def propose(state):
+            state = state if isinstance(state, dict) else {}
+            if state.get("passkey") or state.get("issuer") != public:
+                raise Unavailable()
+            return dict(state, proposal=proposal)
 
-        return app
+        approvals.store.update(approvals.owner_key, propose, {})
+        # Google confirms the owner again, now committing to this exact passkey.
+        flow, url = google.start(nonce(origin, mailbox, public, *found, challenge), purpose="enroll", silent=True)
+        session["flow"] = dict(flow, challenge=challenge)
+        return redirect(url, 303)
 
     @app.post("/review")
     def review():
-        item = approvals.review(request.form.get("code", ""), session["sid"])
+        state = shared()
+        key = credential(state)
+        if key is None:
+            raise Unavailable()
+        item = approvals.review(request.form.get("code", ""), session["sid"], issuer(state))
         options = generate_authentication_options(
-            rp_id=rp, challenge=base64url_to_bytes(item["challenge"]), user_verification=UV,
-            allow_credentials=[PublicKeyCredentialDescriptor(id=key_id)])
+            rp_id=rp, challenge=decode(item["challenge"]), user_verification=UV,
+            allow_credentials=[PublicKeyCredentialDescriptor(id=key[0])])
         scope = item["scope"]
         operation = scope.get("operation", "history")
         if operation not in ("history", "attachment"):
             raise Unavailable()
         last = date.fromisoformat(scope["end_date"]) - timedelta(days=1) if operation == "history" else None
-        return page("review", mailbox=approvals.mailbox, scope=scope, last=last, expires=timestamp(item["expires"]),
+        return page("review", mailbox=mailbox, scope=scope, last=last, expires=timestamp(item["expires"]),
                     options=json.loads(options_to_json(options)))
 
     @app.post("/deny")
     def deny():
-        approvals.decide(session["sid"], request.form["challenge"], False)
+        approvals.decide(session["sid"], request.form["challenge"], False, issuer(shared()))
         return page("denied")
 
     @app.post("/approve")
     def approve():
         challenge = request.form["challenge"]
+        state = shared()
+        public = issuer(state)
         try:
+            key = credential(state)
             raw = json.loads(request.form.get("credential", ""))
-            assertion = verify_authentication_response(
-                credential=raw, expected_challenge=base64url_to_bytes(challenge),
-                expected_rp_id=rp, expected_origin=origin, credential_public_key=public_key,
-                credential_current_sign_count=0, require_user_verification=True)
-            if not hmac.compare_digest(assertion.credential_id, key_id):
+            result = verify_authentication_response(
+                credential=raw, expected_challenge=decode(challenge), expected_rp_id=rp, expected_origin=origin,
+                credential_public_key=key[1], credential_current_sign_count=0, require_user_verification=True)
+            if not hmac.compare_digest(result.credential_id, key[0]):
                 raise Unavailable()
-            # The guard verifies these fields again with its own pinned key.
             signed = dict(id=raw["id"], rawId=raw["rawId"], type=raw["type"],
                           response={k: raw["response"][k] for k in ("clientDataJSON", "authenticatorData", "signature")})
         except (WebAuthnException, Unavailable, ValueError, KeyError, TypeError):
-            approvals.decide(session["sid"], challenge, False)
+            approvals.decide(session["sid"], challenge, False, public)
             raise Unavailable() from None
-        # The durable compare-and-set also checks the exact challenge issued
-        # for this session and this review, even if another tab has intervened.
-        approvals.decide(session["sid"], challenge, True, signed)
+        # The guard verifies these fields again with the passkey it pinned itself.
+        approvals.decide(session["sid"], challenge, True, public, signed)
         return page("approved")
 
     return app

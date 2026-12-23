@@ -19,12 +19,16 @@ from webauthn.helpers import base64url_to_bytes
 
 from authenticator import OWNER, TestKey
 from guard.approval import Approvals, Unavailable, digest, encode
+from guard.enrollment import Trust
 from guard.http import dispatch
 from guard.model import Attachment, Message
 from guard.service import Guard, Policy
 from test_documents import CSV, parsed
-from test_exceptions import ORIGIN, REQUEST, fixture, owner_decides, post, settings
+from test_exceptions import ORIGIN, REQUEST, enroll, fixture, google, owner_decides, post, settings, shared
 from test_quota import Blob
+
+BLOBS = dict(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
+             MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust")
 
 
 def store(azure=False):
@@ -86,6 +90,7 @@ class Assertions(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.env = self.enterContext(patch.dict(os.environ, settings(self.tmp), clear=True))
+        self.enterContext(google())
         self.env["MAIL_ATTACHMENT_ORIGINALS"] = "true"
         self.provider = fixture()
         self.provider.messages["a"] = Message("a", "Receipt", "desk@example.org",
@@ -99,17 +104,23 @@ class Assertions(unittest.TestCase):
         self.env["MAIL_APPROVAL_DB"] = str(Path(folder) / "approval.sqlite")
         self.provider.calls.clear()
 
+    def enrolled(self, item, azure=False):
+        _, record, _ = shared(azure)
+        if not record.get("passkey") and not record.get("proposal"):
+            enroll(azure=azure)
+        return item
+
     def history(self, principal=None):
         status, item = post("prepare_exception", principal, **REQUEST)
         self.assertEqual(status, 200)
-        return item
+        return self.enrolled(item, azure=principal is not None)
 
     def original(self):
         attachment = post("read", message_id="a")[1]["attachments"][0]["attachment_id"]
         status, item = post("prepare_attachment", message_id="a", attachment_id=attachment)
         self.assertEqual(status, 200)
         self.provider.calls.clear()  # preparing reads the file to bind its digest
-        return item
+        return self.enrolled(item)
 
     def test_stored_approval_without_valid_owner_signature_grants_nothing(self):
         for name, forgery in FORGERIES.items():
@@ -226,61 +237,54 @@ class Assertions(unittest.TestCase):
             self.assertEqual(post("exception_status", request_id=item["request_id"])[1], {"status": "denied"})
             self.assertFalse(self.provider.calls)
 
-    def test_guard_trusts_only_its_own_pinned_key(self):
+    def test_guard_trusts_only_the_passkey_it_pinned(self):
         other = TestKey()
-        for signer, pinned, expected in ((OWNER, other, "denied"), (other, OWNER, "denied"), (other, other, "completed")):
-            with self.subTest(signer=signer is OWNER, pinned=pinned is OWNER), patch.dict(self.env, pinned.guard_settings()):
+        for prepare, route in ((self.history, "exception_status"), (self.original, "attachment_status")):
+            with self.subTest(route=route):
                 self.fresh()
-                for operation in ("history", "attachment"):
-                    item = self.history() if operation == "history" else self.original()
-                    route = "exception_status" if operation == "history" else "attachment_status"
-                    self.provider.calls.clear()
-                    owner_decides(item["user_code"], key=signer)
-                    result = post(route, request_id=item["request_id"])[1]
-                    self.assertEqual(result["status"], expected)
-                    self.assertEqual(bool(self.provider.calls), expected == "completed")
-                    if route == "attachment_status" and expected == "completed":
-                        self.assertEqual(base64.b64decode(result["attachment"]["content_base64"]), CSV)
+                item = prepare()
+                owner_decides(item["user_code"], key=other)
+                self.assertEqual(post(route, request_id=item["request_id"]), (200, {"status": "denied"}))
+                self.assertFalse(self.provider.calls)
+                item = prepare()
+                self.provider.calls.clear()
+                owner_decides(item["user_code"])
+                result = post(route, request_id=item["request_id"])[1]
+                self.assertEqual(result["status"], "completed")
+                if route == "attachment_status":
+                    self.assertEqual(base64.b64decode(result["attachment"]["content_base64"]), CSV)
+        # Rewriting the copy the site displays changes nothing the guard relies on.
+        item = self.history()
+        state, _, _ = shared()
+        forged = dict(credential_id=encode(other.raw_id), public_key=encode(other.cose), sub="owner-sub")
+        state.store.update(state.owner_key, lambda current: dict(current, passkey=forged), {})
+        self.provider.calls.clear()
+        owner_decides(item["user_code"], key=other)
+        self.assertEqual(post("exception_status", request_id=item["request_id"]), (200, {"status": "denied"}))
+        self.assertFalse(self.provider.calls)
 
-    def test_guard_rechecks_issuance_independently_of_the_site(self):
+    def test_reset_discards_outstanding_approvals(self):
         for prepare, route in ((self.history, "exception_status"), (self.original, "attachment_status")):
             with self.subTest(route=route):
                 self.fresh()
                 item = prepare()
                 owner_decides(item["user_code"])
-                with patch.dict(self.env, MAIL_APPROVAL_ISSUER_PRIVATE_KEY=encode(os.urandom(32))):
-                    self.assertEqual(post(route, request_id=item["request_id"]), (200, {"status": "denied"}))
+                Path(self.env["MAIL_APPROVAL_TRUST_DB"]).unlink()  # the operator's reset
+                self.assertEqual(post(route, request_id=item["request_id"]), (200, {"status": "denied"}))
                 self.assertFalse(self.provider.calls)
+                self.assertIsNone(shared()[1]["passkey"])
 
-    def test_missing_or_invalid_issuance_key_never_creates_or_claims_requests(self):
-        item = self.history()
-        owner_decides(item["user_code"])
-        for value in ("", "invalid", "A" * 42 + "!"):
-            with self.subTest(value=value), patch.dict(self.env, MAIL_APPROVAL_ISSUER_PRIVATE_KEY=value):
-                self.assertEqual(post("policy")[0], 503)
-                with self.assertLogs(level="ERROR"):
-                    self.assertEqual(post("prepare_exception", **REQUEST)[0], 503)
-                    self.assertEqual(post("exception_status", request_id=item["request_id"])[0], 503)
-                self.assertEqual(record()["status"], "approved")
-                self.assertFalse(self.provider.calls)
-
-    def test_missing_invalid_or_unavailable_verifier_fails_closed(self):
-        valid = OWNER.guard_settings()
+    def test_missing_settings_or_shared_trust_store_never_create_requests(self):
         variants = {
-            "missing": {}, "empty": dict(MAIL_APPROVAL_CREDENTIAL_ID="", MAIL_APPROVAL_PUBLIC_KEY=""),
-            "only ID": dict(MAIL_APPROVAL_CREDENTIAL_ID=valid["MAIL_APPROVAL_CREDENTIAL_ID"]),
-            "not base64url": dict(valid, MAIL_APPROVAL_CREDENTIAL_ID="a+b/c"),
-            "not COSE": dict(valid, MAIL_APPROVAL_PUBLIC_KEY=encode(b"\x01")),
-            "incomplete EC key": dict(valid, MAIL_APPROVAL_PUBLIC_KEY="pQECAyYgASFYIAAA"),
-            "ID over 1023 bytes": dict(valid, MAIL_APPROVAL_CREDENTIAL_ID=encode(bytes(1024))),
+            "no Google client": dict(MAIL_APPROVAL_GOOGLE_CLIENT_ID=""),
+            "no owner": dict(MAIL_APPROVAL_OWNER_EMAIL=""),
+            "owner not an address": dict(MAIL_APPROVAL_OWNER_EMAIL="owner"),
+            "no trust store": dict(MAIL_APPROVAL_TRUST_DB=""),
+            "trust store shared with the site": dict(MAIL_APPROVAL_TRUST_DB=self.env["MAIL_APPROVAL_DB"]),
         }
-        for name, keys in variants.items():
+        for name, change in variants.items():
             for feature in ("history", "attachment"):
-                with self.subTest(variant=name, feature=feature):
-                    self.fresh()
-                    for setting in valid:
-                        self.env.pop(setting, None)
-                    self.env.update(keys)
+                with self.subTest(variant=name, feature=feature), patch.dict(self.env, change):
                     if feature == "attachment":
                         self.env["MAIL_EXCEPTIONS"] = "false"
                     prepare = (("prepare_exception", REQUEST) if feature == "history" else
@@ -289,36 +293,40 @@ class Assertions(unittest.TestCase):
                     with self.assertLogs(level="ERROR") as logs:
                         status = post(prepare[0], **prepare[1])
                     self.assertEqual(status, (503, {"error": "Approval unavailable. No access granted."}))
-                    self.assertIn("Pinned approval passkey required" if name in ("missing", "empty", "only ID")
-                                  else "Invalid pinned approval passkey", logs.output[0])
-                    self.assertFalse(Path(self.env["MAIL_APPROVAL_DB"]).exists())
-                    self.env["MAIL_EXCEPTIONS"] = "true"
-        self.env.update(valid)
-        self.assertEqual(post("policy")[0], 200)
-        with patch.dict(self.env, MAIL_APPROVAL_CREDENTIAL_ID=encode(bytes(1023))):
-            self.assertEqual(post("policy")[0], 200)
-
-        self.fresh()
-        item = self.history()
-        owner_decides(item["user_code"])
-        for broken in (dict(MAIL_APPROVAL_PUBLIC_KEY=""), None):
-            with self.subTest(broken=broken or "library"), self.assertLogs(level="ERROR") as logs:
-                with patch.dict(self.env, broken or {}), \
-                        patch.dict(sys.modules, {} if broken else {"webauthn": None, "webauthn.helpers": None}):
-                    self.assertEqual(post("exception_status", request_id=item["request_id"])[0], 503)
-                self.assertIn("Pinned approval passkey required" if broken else "WebAuthn library unavailable",
-                              logs.output[0])
-                self.assertEqual(record()["status"], "approved")
-                self.assertFalse(self.provider.calls)
-        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
-
-        for setting in valid:
-            self.env.pop(setting)
-        self.env.pop("MAIL_APPROVAL_ISSUER_PRIVATE_KEY")
-        self.env.update(MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="false")
+                    self.assertIn("Separate approval trust store required" if "trust store" in name
+                                  else "Owner enrollment settings required", logs.output[0])
+                    for setting in ("MAIL_APPROVAL_DB", "MAIL_APPROVAL_TRUST_DB"):
+                        self.assertFalse(Path(self.tmp, Path(settings(self.tmp)[setting]).name).exists())
+        self.env.update(MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="false", MAIL_APPROVAL_OWNER_EMAIL="")
         self.assertEqual(post("policy")[0], 200)
         self.assertEqual(post("prepare_exception", **REQUEST)[0], 404)
         self.assertEqual(post("search", query="Pobyt")[0], 200)
+
+    def test_invalid_trust_record_or_unavailable_library_fails_closed(self):
+        item = self.history()
+        owner_decides(item["user_code"])
+        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
+        item = self.history()
+        owner_decides(item["user_code"])
+        trust = Trust.configured(Approvals.configured(azure=False), azure=False)
+        good = trust.store.read(trust.key)
+        for name, change in {"not an object": lambda r: [r], "issuer": lambda r: dict(r, issuer="invalid"),
+                             "passkey": lambda r: dict(r, passkey=dict(r["passkey"], public_key=encode(b"\x01"))),
+                             "empty passkey": lambda r: dict(r, passkey={})}.items():
+            with self.subTest(name), self.assertLogs(level="ERROR") as logs:
+                trust.store.update(trust.key, lambda _: change(good), {})
+                self.assertEqual(post("exception_status", request_id=item["request_id"])[0], 503)
+                self.assertEqual(post("prepare_exception", **REQUEST)[0], 503)
+                self.assertIn("Invalid approval trust record", logs.output[0])
+                self.assertEqual(record()["status"], "approved")
+        trust.store.update(trust.key, lambda _: good, {})
+        with self.assertLogs(level="ERROR") as logs, \
+                patch.dict(sys.modules, {"webauthn": None, "webauthn.helpers": None}):
+            self.assertEqual(post("exception_status", request_id=item["request_id"])[0], 503)
+        self.assertIn("WebAuthn library unavailable", logs.output[0])
+        self.assertEqual(record()["status"], "approved")
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
 
     def test_verifier_failure_is_an_outage_not_a_decision(self):
         item = self.history()
@@ -333,7 +341,7 @@ class Assertions(unittest.TestCase):
         self.assertEqual(post("exception_status", request_id=item["request_id"])[1]["status"], "completed")
 
     def test_concurrent_replicas_never_honor_a_forged_record(self):
-        self.env["MAIL_APPROVAL_BLOB_URL"] = "https://example.blob.core.windows.net/decisions"
+        self.env.update(BLOBS)
         remote = Blob()
         with patch("guard.quota.managed_identity_token", return_value="synthetic"), \
                 patch("guard.quota.open_request", side_effect=remote):
@@ -346,11 +354,11 @@ class Assertions(unittest.TestCase):
         self.assertFalse(self.provider.calls)
 
     def test_lost_conditional_write_discards_the_verified_grant(self):
-        self.env["MAIL_APPROVAL_BLOB_URL"] = "https://example.blob.core.windows.net/decisions"
+        self.env.update(BLOBS)
         remote = Blob()
 
         def conflict(req, timeout):
-            if req.get_method() == "PUT" and json.loads(req.data)["request"]["status"] == "consumed":
+            if req.get_method() == "PUT" and json.loads(req.data).get("request", {}).get("status") == "consumed":
                 version, raw = remote.data[req.full_url]
                 state = json.loads(raw)
                 state["request"]["status"] = "denied"

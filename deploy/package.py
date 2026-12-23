@@ -13,13 +13,13 @@ FILES = (
     "function_app.py", "host.json", "requirements.txt", "guard/__init__.py", "guard/azure.py",
     "guard/gmail.py", "guard/http.py", "guard/imap.py", "guard/model.py", "guard/numbers.py",
     "guard/query.py", "guard/sanitizer.py", "guard/service.py", "guard/text.py", "guard/detector.py", "guard/quota.py",
-    "guard/approval.py", "guard/exceptions.py", "guard/pickup.py", "guard/documents.py",
+    "guard/approval.py", "guard/enrollment.py", "guard/exceptions.py", "guard/pickup.py", "guard/documents.py",
 )
 OWNER_FILES = (
     "approval_site/function_app.py", "approval_site/host.json", "requirements.txt", "requirements-local.txt",
     "requirements-approval.txt", "approval_site/__init__.py", "approval_site/oidc.py",
     "approval_site/templates/page.html", "approval_site/static/owner.css", "approval_site/static/passkey.js",
-    "guard/__init__.py", "guard/azure.py", "guard/quota.py", "guard/approval.py",
+    "guard/__init__.py", "guard/azure.py", "guard/quota.py", "guard/approval.py", "guard/enrollment.py",
 )
 
 

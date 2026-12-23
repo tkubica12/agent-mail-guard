@@ -230,9 +230,8 @@ class Outputs(unittest.TestCase):
         self.assertRaises(ValueError, Policy, max_mb=26)
 
     def test_admin_rules(self):
-        with patch.dict("os.environ", {"MAIL_WITHHOLD": "restricted; Přísné", "MAIL_ALLOW_ATTACHMENTS": "1"}):
+        with patch.dict("os.environ", {"MAIL_WITHHOLD": "restricted; Přísné"}):
             policy = Policy.from_env()
-            self.assertFalse(policy.attachments)
             for msg in (Message("id", text="PRISNE"), Message("id", labels=["Restricted"])):
                 self.assertTrue(Guard(Fake(msg), policy).read("id")["security_withheld"])
 
@@ -248,5 +247,3 @@ class Outputs(unittest.TestCase):
                          ["unsupported", "unsupported", "unsupported", "available", "limit"])
         self.assertEqual(g.attachments("id", True), result)
         self.assertNotIn("content_base64", str(result))
-        with patch.dict("os.environ", {"MAIL_ALLOW_ATTACHMENTS": "true"}, clear=True):
-            self.assertFalse(Guard(g.provider, Policy.from_env()).files_enabled)

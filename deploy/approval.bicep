@@ -8,19 +8,12 @@ param guardStorageName string
 param mailboxId string
 @description('Exact HTTPS origin without trailing slash.')
 param approvalOrigin string
+@description('Match approvalGoogleClientId on the guard.')
 param googleClientId string
 @secure()
 param googleClientSecret string
-@secure()
-param googleOwnerSub string
-@secure()
-param sessionKey string
-@secure()
-param bootstrapSha256 string = ''
-param credentialId string = ''
-param publicKey string = ''
-@description('Pinned Ed25519 public key of the guard, unpadded base64url. Required outside enrollment.')
-param issuerPublicKey string = ''
+@description('Match approvalOwnerEmail on the guard. The only Google account that can sign in and enroll.')
+param ownerEmail string
 
 resource guardStorage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: guardStorageName
@@ -76,17 +69,13 @@ resource owner 'Microsoft.Web/sites@2024-04-01' = {
       ftpsState: 'Disabled'
       appSettings: [
         { name: 'AzureWebJobsStorage__accountName', value: storage.name }
+        { name: 'AzureWebJobsDisableHomepage', value: 'true' }
         { name: 'MAIL_APPROVAL_BLOB_URL', value: '${guardStorage.properties.primaryEndpoints.blob}mail-guard-approvals' }
         { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
         { name: 'MAIL_MAILBOX_ID', value: mailboxId }
-        { name: 'GOOGLE_CLIENT_ID', value: googleClientId }
+        { name: 'MAIL_APPROVAL_GOOGLE_CLIENT_ID', value: googleClientId }
+        { name: 'MAIL_APPROVAL_OWNER_EMAIL', value: ownerEmail }
         { name: 'GOOGLE_CLIENT_SECRET', value: googleClientSecret }
-        { name: 'GOOGLE_OWNER_SUB', value: googleOwnerSub }
-        { name: 'APPROVAL_SESSION_KEY', value: sessionKey }
-        { name: 'APPROVAL_BOOTSTRAP_SHA256', value: bootstrapSha256 }
-        { name: 'APPROVAL_CREDENTIAL_ID', value: credentialId }
-        { name: 'APPROVAL_PUBLIC_KEY', value: publicKey }
-        { name: 'APPROVAL_ISSUER_PUBLIC_KEY', value: issuerPublicKey }
       ]
     }
   }

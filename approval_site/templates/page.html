@@ -13,17 +13,28 @@
     <strong><svg aria-hidden="true" width="30" height="28" viewBox="0 0 30 28" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
       <path d="M13 21H2V5h24v6M2 5l12 10L26 5"/><rect x="17" y="16" width="11" height="9" rx="2"/><path d="M19 16v-2a3.5 3.5 0 0 1 7 0v2"/>
     </svg>Agent Mail Guard</strong>
-    {% if view not in ['review','register','keys'] %}
+    {% if view not in ['review','enroll'] %}
       <a lang="{{ t('en','cs') }}" href="/?lang={{ t('en','cs') }}">{{ t('English','Česky') }}</a>
     {% endif %}
   </header>
   <main>
     {% if view == 'login' %}
       <h1>{{ t('Schválení přístupu k poště', 'Review mail access') }}</h1>
-      <p>{{ t('Přihlaste se jako vlastník schránky. Přihlášení samo o sobě agentovi přístup nedá.',
-               'Sign in as the mailbox owner. Signing in does not grant the agent access.') }}</p>
+      <p>{{ t('Přihlaste se Google účtem vlastníka schránky. Přihlášení samo o sobě agentovi přístup nedá.',
+               'Sign in with the mailbox owner’s Google account. Signing in does not grant the agent access.') }}</p>
       <a class="primary" href="/login">{{ t('Přihlásit se přes Google', 'Sign in with Google') }}</a>
+    {% elif view == 'waiting' %}
+      <h1>{{ t('Zatím žádná žádost', 'No request yet') }}</h1>
+      <p>{{ t('Nejprve požádejte agenta o přístup. Dá vám kód, který zadáte zde.',
+               'First ask your agent for access. It gives you a code to enter here.') }}</p>
+    {% elif view == 'enroll' %}
+      <h1>{{ t('Vytvořte přístupový klíč', 'Create your passkey') }}</h1>
+      <p>{{ t('Jednorázové nastavení. Zařízení si vyžádá otisk prstu, obličej nebo zámek obrazovky a klíč uloží do svého správce hesel. Potom nastavení ještě jednou potvrdíte u Googlu.',
+               'One-time setup. Your device asks for a fingerprint, face or screen lock and saves the passkey in its password manager. You then confirm the setup with Google once more.') }}</p>
+      <p>{{ t('Použijte vlastní zařízení, které agent neovládá. Tento klíč pak potvrzuje každé další schválení a změnit ho může jen správce Guardu.',
+               'Use your own device that the agent does not control. This passkey then confirms every approval; only the Guard administrator can change it.') }}</p>
     {% elif view == 'code' %}
+      {% if enrolled %}<p class="notice" role="status">{{ t('Přístupový klíč je uložen.', 'Passkey saved.') }}</p>{% endif %}
       <h1>{{ t('Zadejte kód žádosti', 'Enter the request code') }}</h1>
       <p id="hint">{{ t('Použijte osm znaků z konverzace, ve které jste požádali o hledání nebo o soubor. Kód platí pět minut a pouze zobrazí podrobnosti.',
                        'Use the eight characters from the conversation where you requested a search or a file. The code lasts five minutes and only shows the details.') }}</p>
@@ -34,24 +45,6 @@
                autocomplete="off" spellcheck="false" minlength="8" maxlength="9" required>
         <button class="primary">{{ t('Zkontrolovat žádost', 'Review request') }}</button>
       </form>
-    {% elif view == 'setup' %}
-      <h1>{{ t('Registrace přístupového klíče', 'Enroll a passkey') }}</h1>
-      <p>{{ t('V režimu registrace nelze schvalovat žádosti.', 'Requests cannot be approved in enrollment mode.') }}</p>
-      <form action="/setup" method="post">
-        {{ csrf() }}
-        <label for="secret">{{ t('Registrační tajemství od správce', 'Enrollment secret from the operator') }}</label>
-        <input type="password" id="secret" name="secret" autocomplete="off" required>
-        <button class="primary">{{ t('Pokračovat', 'Continue') }}</button>
-      </form>
-    {% elif view == 'keys' %}
-      <h1>{{ t('Klíč zatím není aktivní', 'Key not yet active') }}</h1>
-      <p>{{ t('Správce musí tyto veřejné hodnoty ověřit a nastavit mimo web. Poté vypne režim registrace.',
-               'The operator must verify and install these public values outside this site and disable enrollment mode.') }}</p>
-      <pre>APPROVAL_CREDENTIAL_ID={{ credential }}
-APPROVAL_PUBLIC_KEY={{ public_key }}</pre>
-    {% elif view == 'register' %}
-      <h1>{{ t('Vytvořte přístupový klíč', 'Create a passkey') }}</h1>
-      <p>{{ t('Použijte vlastní důvěryhodné zařízení mimo dosah agenta.', 'Use your own trusted device outside the agent’s control.') }}</p>
     {% elif view == 'review' %}
       {% if scope.operation == 'attachment' %}
       <h1>{{ t('Předat agentovi originál jedné přílohy?', 'Give the agent one original file?') }}</h1>

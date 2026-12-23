@@ -1,14 +1,18 @@
-"""Synthetic software authenticator: real ECDSA P-256 signatures, no device or account."""
+"""Synthetic software authenticator and Google issuer: real signatures, no device or account."""
 
 import hashlib
+import io
 import json
 import secrets
+import time
 
 import cbor2
+import jwt
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from webauthn.helpers import bytes_to_base64url as encode
+
+from guard.enrollment import GOOGLE_KEYS, nonce
 
 
 def sha(data):
@@ -23,9 +27,6 @@ class TestKey:
         self.raw_id = secrets.token_bytes(32)
         numbers = self.private.public_key().public_numbers()
         self.cose = cbor2.dumps({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32), -3: numbers.y.to_bytes(32)})
-
-    def guard_settings(self):
-        return dict(MAIL_APPROVAL_CREDENTIAL_ID=encode(self.raw_id), MAIL_APPROVAL_PUBLIC_KEY=encode(self.cose))
 
     def response(self, challenge, *, origin="https://owner.example.org", rp="owner.example.org", uv=True, up=True,
                  enroll=False, kind=None):
@@ -46,5 +47,43 @@ class TestKey:
         return json.loads(self.response(challenge, **kwargs))
 
 
+class GoogleIssuer:
+    """RS256 ID tokens and the matching key set, served in place of Google's endpoint."""
+
+    client = "sample.apps.googleusercontent.com"
+    email = "owner@example.org"
+
+    def __init__(self, private=None):
+        self.private = private or rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def jwks(self):
+        key = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.private.public_key()))
+        return {"keys": [dict(key, kid="synthetic", alg="RS256", use="sig")]}
+
+    def token(self, value, **changes):
+        """An ID token with the given nonce. A change to None removes that claim."""
+        now = int(time.time())
+        claims = dict(iss="https://accounts.google.com", aud=self.client, azp=self.client, sub="owner-sub",
+                      email=self.email, email_verified=True, nonce=value, iat=now, exp=now + 3600)
+        claims.update(changes)
+        claims = {k: v for k, v in claims.items() if v is not None}
+        return jwt.encode(claims, self.private, algorithm="RS256", headers={"kid": "synthetic"})
+
+    def serve(self, req, timeout):
+        assert req.full_url == GOOGLE_KEYS and req.get_method() == "GET"
+        return io.BytesIO(json.dumps(self.jwks()).encode())
+
+
+def enrollment(key, issuer, *, origin="https://owner.example.org", mailbox="sample", google=None, ceremony=None,
+               **claims):
+    """What the owner site stores after a passkey registration that Google confirmed."""
+    challenge = encode(secrets.token_bytes(32))
+    credential_id, public_key = encode(key.raw_id), encode(key.cose)
+    token = (google or GOOGLE).token(nonce(origin, mailbox, issuer, credential_id, public_key, challenge), **claims)
+    registration = json.loads(key.response(challenge, enroll=True, **(ceremony or {})))
+    return dict(issuer=issuer, challenge=challenge, registration=registration, credential_id=credential_id,
+                public_key=public_key, created=int(time.time()), id_token=token)
+
+
 OWNER = TestKey()
-ISSUER = Ed25519PrivateKey.generate()
+GOOGLE = GoogleIssuer()

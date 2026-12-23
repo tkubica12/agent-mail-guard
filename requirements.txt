@@ -1,3 +1,4 @@
 azure-functions==1.26.0
 webauthn==3.0.1
 cryptography==51.0.1
+pyjwt[crypto]==2.15.1

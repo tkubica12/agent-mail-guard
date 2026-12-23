@@ -34,15 +34,12 @@ param dailyBytes int = 0
 @minValue(0)
 @maxValue(36500)
 param maxAgeDays int = 0
-@description('Empty disables historical requests. Set only after provisioning the separate HTTPS owner site and store.')
+@description('Empty disables owner approvals for history and originals. Set after deploying the owner site.')
 param approvalOrigin string = ''
-@description('Owner passkey credential ID (base64url), pinned on the guard. Required to enable either approval feature.')
-param approvalCredentialId string = ''
-@description('Owner passkey COSE public key (base64url), pinned on the guard. Required to enable either approval feature.')
-param approvalPublicKey string = ''
-@secure()
-@description('Dedicated Ed25519 private key for issuing requests. Unpadded base64url of 32 raw bytes. Guard only.')
-param approvalIssuerPrivateKey string = ''
+@description('OAuth client ID of the owner site\'s Google sign-in. Required with approvalOrigin.')
+param approvalGoogleClientId string = ''
+@description('The only Google account that can enroll the owner passkey. Required with approvalOrigin.')
+param approvalOwnerEmail string = ''
 @description('Set false to use the owner site only for individual files.')
 param historicalAccess bool = true
 @minValue(1)
@@ -72,6 +69,12 @@ resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@20
 
 resource counters 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
   name: '${storage.name}/default/mail-guard-quotas'
+  properties: { publicAccess: 'None' }
+}
+
+// Issuance key and pinned owner passkey. Never grant the owner site access here.
+resource trust 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  name: '${storage.name}/default/mail-guard-trust'
   properties: { publicAccess: 'None' }
 }
 
@@ -135,9 +138,9 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         empty(approvalOrigin) ? [] : [
           { name: 'MAIL_APPROVAL_ORIGIN', value: approvalOrigin }
           { name: 'MAIL_APPROVAL_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-approvals' }
-          { name: 'MAIL_APPROVAL_CREDENTIAL_ID', value: approvalCredentialId }
-          { name: 'MAIL_APPROVAL_PUBLIC_KEY', value: approvalPublicKey }
-          { name: 'MAIL_APPROVAL_ISSUER_PRIVATE_KEY', value: approvalIssuerPrivateKey }
+          { name: 'MAIL_APPROVAL_TRUST_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}mail-guard-trust' }
+          { name: 'MAIL_APPROVAL_GOOGLE_CLIENT_ID', value: approvalGoogleClientId }
+          { name: 'MAIL_APPROVAL_OWNER_EMAIL', value: approvalOwnerEmail }
         ],
         !historicalAccess || empty(approvalOrigin) || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }
@@ -149,7 +152,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         dailyBytes > 0 ? [{ name: 'MAIL_DAILY_BYTES', value: string(dailyBytes) }] : [])
     }
   }
-  dependsOn: [container, counters]
+  dependsOn: [container, counters, trust]
 }
 
 resource storageAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {

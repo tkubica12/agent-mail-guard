@@ -7,8 +7,10 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from authenticator import ISSUER, OWNER, encode
-from guard.approval import Approvals, Unavailable, issuer_key
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from authenticator import GOOGLE, OWNER, enrollment
+from guard.approval import Approvals, Unavailable, decode
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import BODY, ImapBackend
@@ -31,18 +33,38 @@ def fixture():
 
 
 def settings(folder):
-    return dict(MAIL_APPROVAL_DB=str(Path(folder) / "approval.sqlite"), MAIL_APPROVAL_ORIGIN=ORIGIN,
+    return dict(MAIL_APPROVAL_DB=str(Path(folder) / "approval.sqlite"),
+                MAIL_APPROVAL_TRUST_DB=str(Path(folder) / "trust.sqlite"), MAIL_APPROVAL_ORIGIN=ORIGIN,
                 MAIL_MAILBOX_ID="sample", MAIL_BACKEND="imap", MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true",
-                MAIL_APPROVAL_ISSUER_PRIVATE_KEY=encode(ISSUER.private_bytes_raw()),
-                APPROVAL_ISSUER_PUBLIC_KEY=encode(ISSUER.public_key().public_bytes_raw()),
-                **OWNER.guard_settings())
+                MAIL_APPROVAL_GOOGLE_CLIENT_ID=GOOGLE.client, MAIL_APPROVAL_OWNER_EMAIL=GOOGLE.email)
+
+
+def google():
+    """Serve the synthetic Google keys to the guard; nothing leaves the process."""
+    return patch("guard.enrollment.open_request", side_effect=GOOGLE.serve)
+
+
+def shared(azure=False):
+    state = Approvals.configured(azure=azure)
+    record = state.store.read(state.owner_key) or {}
+    return state, record, Ed25519PublicKey.from_public_bytes(decode(record["issuer"])) if "issuer" in record else None
+
+
+def enroll(key=OWNER, *, azure=False, **claims):
+    """The owner site's first sign-in: a passkey proposal that Google confirmed."""
+    state, record, _ = shared(azure)
+    proposal = enrollment(key, record["issuer"], **claims)
+    state.store.update(state.owner_key, lambda current: dict(current, proposal=proposal), {})
 
 
 def owner_decides(user_code, allow=True, *, azure=False, key=OWNER):
-    """The owner site's role: review the code, then deny or store a signed approval."""
-    state = Approvals.configured(azure=azure, issuer=issuer_key(private=False))
-    review = state.review(user_code, "owner")
-    state.decide("owner", review["challenge"], allow, key.assertion(review["challenge"]) if allow else None)
+    """The owner site's role: enroll on first use, review the code, then deny or store a signed approval."""
+    _, record, _ = shared(azure)
+    if not record.get("passkey") and not record.get("proposal"):
+        enroll(key, azure=azure)
+    state, _, issuer = shared(azure)
+    review = state.review(user_code, "owner", issuer)
+    state.decide("owner", review["challenge"], allow, issuer, key.assertion(review["challenge"]) if allow else None)
     return review
 
 
@@ -50,6 +72,7 @@ class Historical(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.env = self.enterContext(patch.dict(os.environ, settings(self.tmp), clear=True))
+        self.enterContext(google())
         self.provider = fixture()
         self.detector = None
         self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(
@@ -105,10 +128,10 @@ class Historical(unittest.TestCase):
         key = dict(request_id=item["request_id"])
         self.assertEqual(post("exception_status", **key), (200, {"status": "pending"}))
         self.assertEqual(post("exception_status", **key)[0], 429)
-        state = Approvals.configured(azure=False, issuer=issuer_key(private=False))
+        state, _, issuer = shared()
         for _ in range(5):
-            self.assertRaises(Unavailable, state.review, "00000000", "owner")
-        self.assertRaises(Unavailable, state.review, item["user_code"], "owner")
+            self.assertRaises(Unavailable, state.review, "00000000", "owner", issuer)
+        self.assertRaises(Unavailable, state.review, item["user_code"], "owner", issuer)
         self.assertEqual(post("exception_status", **key)[1], {"status": "denied"})
         for _ in range(2):
             self.decide(self.prepare(), False)
@@ -118,10 +141,10 @@ class Historical(unittest.TestCase):
     def test_expiry_before_decision_before_claim_and_after_read(self):
         with patch("time.time", return_value=1800000000) as clock:
             item = self.prepare()
-            state = Approvals.configured(azure=False, issuer=issuer_key(private=False))
-            review = state.review(item["user_code"], "owner")
+            state, _, issuer = shared()
+            review = state.review(item["user_code"], "owner", issuer)
             clock.return_value += 300
-            self.assertRaises(Unavailable, state.decide, "owner", review["challenge"], True,
+            self.assertRaises(Unavailable, state.decide, "owner", review["challenge"], True, issuer,
                               OWNER.assertion(review["challenge"]))
             key = self.decide(self.prepare())
             clock.return_value += 300
@@ -138,7 +161,8 @@ class Historical(unittest.TestCase):
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
 
     def test_blob_caller_mailbox_and_concurrent_claim(self):
-        self.env["MAIL_APPROVAL_BLOB_URL"] = "https://example.blob.core.windows.net/decisions"
+        self.env.update(MAIL_APPROVAL_BLOB_URL="https://example.blob.core.windows.net/decisions",
+                        MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust")
         remote = Blob()
         with patch("guard.quota.managed_identity_token", return_value="synthetic"), \
                 patch("guard.quota.open_request", side_effect=remote):
@@ -172,7 +196,7 @@ class Historical(unittest.TestCase):
 
     def test_post_filter_and_normal_protections_even_if_provider_overmatches(self):
         self.env.update(MAIL_BACKEND="gmail", MAIL_ALLOWED_SENDERS="shop@example.org", MAIL_ALLOWED_LABELS="INBOX",
-                        MAIL_ALLOW_ATTACHMENTS="true", MAIL_ORIGINAL_LINKS="true", MAIL_MAX_CHARS="80")
+                        MAIL_ORIGINAL_LINKS="true", MAIL_MAX_CHARS="80")
 
         def message(key, **changes):
             fields = dict(subject="Summer POBYT", sender="shop@example.org", date="2023-05-01T01:00:00+01:00",

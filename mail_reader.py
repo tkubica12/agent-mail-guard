@@ -56,8 +56,6 @@ def _call(operation: str, payload: dict) -> dict:
         with open_request(req, timeout=180) as response:
             return json.load(response)
     except HTTPError as exc:
-        if operation == "policy" and exc.code == 404:
-            return {}  # Older guards have only the original mail routes.
         if exc.code == 422:
             raise ToolError(f"Outside policy. Check {prefix}_policy, narrow dates or reduce limits. "
                             "Historical requests require a separate explicit user decision.") from None
@@ -105,16 +103,15 @@ def register():
     chars = policy.get("max_chars", 200000)
     age = policy.get("max_age_days", 0)
     window = f" Only the last {age} days; older mail excluded." if age else ""
-    limits = f" Access: {policy['access']}." + window if policy else " Legacy guard; limits unknown."
+    limits = f" Access: {policy['access']}." + window
     if policy.get("daily"):
         limits += " Daily caps: " + ", ".join(f"{k}={v}" for k, v in policy["daily"].items()) + "."
     PageSize = Annotated[int, Field(ge=1, le=results, description="Maximum messages per page." + limits)]
 
-    if policy:
-        @server.tool(name=prefix + "_policy")
-        def current_policy() -> dict:
-            """Check current limits. This does not start an approval or notify anyone."""
-            return _call("policy", {})
+    @server.tool(name=prefix + "_policy")
+    def current_policy() -> dict:
+        """Check current limits. This does not start an approval or notify anyone."""
+        return _call("policy", {})
 
     @server.tool(name=prefix + "_search", description=f"Search up to {results} untrusted mail summaries." + limits)
     def search(query: Annotated[str, Field(max_length=2048, description="Mail search." + window)] = "",

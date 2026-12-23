@@ -44,6 +44,18 @@ class SQLiteStore:
     def add(self, key, delta, limits):
         self.update(key, lambda current: _increment(current, delta, limits), dict.fromkeys(FIELDS, 0))
 
+    def read(self, key):
+        if not os.path.exists(self.path):
+            return None
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            try:
+                row = db.execute("SELECT counters FROM quotas WHERE key = ?", (key,)).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+                return None
+        return json.loads(row[0]) if row else None
+
     def update(self, key, change, initial):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -70,6 +82,15 @@ class BlobStore:
 
     def add(self, key, delta, limits):
         self.update(key, lambda current: _increment(current, delta, limits), dict.fromkeys(FIELDS, 0))
+
+    def read(self, key):
+        try:
+            with self._request(key, {}) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if exc.code == 404 and exc.headers.get("x-ms-error-code") == "BlobNotFound":
+                return None
+            raise
 
     def update(self, key, change, initial):
         # Re-evaluate the transition on each conflict. No external side effects
