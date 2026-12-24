@@ -71,10 +71,11 @@ child process confirms isolation. If that fails, there is no fallback.
 
 The guard checks and masks the extracted content before shortening it.
 For an eligible **unredacted original**, the owner must separately approve
-that exact file using [Google sign-in and a passkey](#one-time-approval-for-older-mail).
-The review shows the message, file, size, type and fingerprint. Only the
-requesting caller can collect it, once. ZIPs and their entries are preview-only.
-Reading a message or preview never requests approval.
+that exact file using [Google sign-in and a passkey](docs/approval.md).
+The review shows message metadata, filename, size, type and fingerprint,
+not the body or file contents. Only the requesting caller can collect it,
+once. ZIPs and their entries are preview-only. Reading a message or preview
+never requests approval.
 
 Filters can miss secrets or block legitimate mail. Originals can contain
 hidden data or malware. There is no antivirus scan. Treat mail and files as
@@ -127,12 +128,12 @@ needed, and setup does not enable either kind of exception.
    notification. On your explicit instruction, the agent makes a separate
    request: up to three messages received **May 1–31, 2023 (UTC)** whose
    subject contains `Booking` (literal, case-insensitive).
-2. **Review.** The guard returns an eight-character code and a fixed site
-   address. The request expires in **five minutes**. On a trusted device
-   outside the agent's control, open the bookmarked approval site, sign in
-   with the designated owner's Google account and enter the code. Check the
-   mailbox, dates, subject filter, message and character limits, and expiry.
-   Check the application and caller as well as the operation.
+2. **Review.** The agent shows an eight-character code. You have **five minutes**.
+   On a trusted device, open the Kit notification if enabled, sign in and
+   compare the code with the one in your conversation without retyping it.
+   Alternatively, sign in at the bookmarked site and enter the code. Check
+   the application, caller, mailbox, dates, subject filter, limits and expiry.
+   Deny any mismatch.
 3. **Decide.** Deny the request or approve it once. Each approval requires
    fresh user verification with the owner's passkey, even when already signed
    in. The code only opens the review. The agent has no approval tool. The
@@ -143,6 +144,8 @@ needed, and setup does not enable either kind of exception.
    receive one filtered batch before the original deadline, with no attachments
    or reusable access token. Other filters, masking, detection and quotas
    still apply. Denial or expiry returns no older mail.
+
+[How the guard and Kit work together: one file, the protocols and enrollment diagnostics](docs/approval.md)
 
 ## Connect a mailbox
 

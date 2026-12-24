@@ -5,15 +5,19 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
+import time
+from http.client import HTTPException
 from pathlib import Path
 
-from approval_kit import Client, SlowDown, Trust, Unavailable
+from approval_kit import Busy, Client, SlowDown, Trust, Unavailable
 
 from .azure import managed_identity_token
 from .quota import BlobStore, SQLiteStore
 
 MAX_ENROLLMENT = 16 * 1024
 RESOURCE = r"(?:api://)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+LOGGER = logging.getLogger(__name__)
 
 
 class NotConfigured(ValueError):
@@ -72,9 +76,9 @@ def client(*, azure):
         raise NotConfigured("Approval configuration unavailable") from None
 
 
-def enrollment_response(raw, *, azure):
+def _enroll(raw, *, azure):
     if len(raw) > MAX_ENROLLMENT:
-        return 413, {"error": "Request too large."}
+        return "request", "invalid", 413, {"error": "Request too large."}
     try:
         args = json.loads(raw.decode("utf-8"))
         if (not isinstance(args, dict) or args.keys() - {"challenge", "id_token", "registration"}
@@ -82,13 +86,48 @@ def enrollment_response(raw, *, azure):
                 or "registration" in args and not isinstance(args["registration"], dict)):
             raise ValueError()
     except (ValueError, RecursionError):
-        return 400, {"error": "Invalid enrollment request."}
+        return "request", "invalid", 400, {"error": "Invalid enrollment request."}
+    stage = "register_sync" if "registration" in args else "login_sync"
     try:
-        return 200, trust(azure=azure).sync(**args)
+        result = trust(azure=azure).sync(**args)
+        # Trust.sync returns the saved state only after the private store commits.
+        if result.get("credential_id") and result.get("public_key"):
+            outcome = "confirmed" if stage == "register_sync" else "existing"
+        elif stage == "login_sync" and result.get("challenge"):
+            outcome = "challenge"
+        else:
+            return stage, "error", 503, {"error": "Enrollment unavailable."}
     except SlowDown:
-        return 429, {"error": "Enrollment rate limited."}
+        return stage, "limited", 429, {"error": "Enrollment rate limited."}
     except Unavailable:
-        return 403, {"error": "Enrollment rejected."}
+        return stage, "rejected", 403, {"error": "Enrollment rejected."}
+    except (OSError, HTTPException, sqlite3.Error, Busy):
+        return stage, "dependency_error", 503, {"error": "Enrollment unavailable."}
     except Exception:
-        logging.error("Owner enrollment unavailable")
-        return 503, {"error": "Enrollment unavailable."}
+        return stage, "error", 503, {"error": "Enrollment unavailable."}
+    return stage, outcome, 200, result
+
+
+def log_enrollment(started, diagnostic_id, status, *, stage="request", outcome="invalid"):
+    if (stage not in ("request", "login_sync", "register_sync")
+            or outcome not in ("challenge", "existing", "confirmed", "rejected", "limited", "invalid",
+                               "dependency_error", "error")
+            or type(status) is not int or status not in (200, 400, 403, 405, 413, 415, 429, 503)):
+        raise ValueError("Unknown enrollment diagnostic")
+    if not isinstance(diagnostic_id, str) or not re.fullmatch(r"[0-9a-f]{32}", diagnostic_id):
+        diagnostic_id = None
+    event = dict(event="approval.enrollment", component="guard", diagnostic_id=diagnostic_id,
+                 stage=stage, outcome=outcome, http_status=status,
+                 duration_ms=(time.monotonic_ns() - started) // 1_000_000)
+    try:
+        LOGGER.warning(json.dumps(event, separators=(",", ":")))
+    except (OSError, RuntimeError):
+        # A disconnected log sink cannot undo a committed key or change the response.
+        pass
+
+
+def enrollment_response(raw, *, azure, diagnostic_id=None):
+    started = time.monotonic_ns()
+    stage, outcome, status, result = _enroll(raw, azure=azure)
+    log_enrollment(started, diagnostic_id, status, stage=stage, outcome=outcome)
+    return status, result

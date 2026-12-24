@@ -249,9 +249,10 @@ eligible standalone PDF, DOCX, XLSX or CSV. The guard requires a complete
 successful preview check even if previews are disabled. Pickup notices,
 blocked or unreadable files and truncated results are ineligible. Use the
 same [five-minute code and review flow](#request-and-review), shared rate
-limits and one active request per mailbox. The owner sees the message,
-sanitized filename, position, size, type, SHA-256, expiry and unredacted-file
-warning. A fresh verified passkey is required. Poll the file route only.
+limits and one active request per mailbox. The owner sees message metadata,
+sanitized filename, position, size, type, SHA-256, expiry and an unredacted-file
+warning, not the message body or file contents. A fresh verified passkey is
+required. Poll the file route only. See the [one-file flow](docs/approval.md).
 
 The first successful claim consumes consent **before** the guard reloads
 and rechecks the caller-bound file, message, mailbox, policy and digest.
@@ -727,9 +728,11 @@ The guard itself [verifies each approval](#decision-verification).
    One request can be active per mailbox. Identical retries by the same caller
    reuse it; conflicts return `409`. At most three new requests per rolling
    15 minutes. The Kit limits code attempts independently.
-4. On the separate site the [enrolled owner](#owner-site-setup) signs in
-   with Google, enters the code and
-   checks the mailbox, operation, exclusive UTC end date, filter, limits and
+4. Show `user_code` and the fixed `verification_uri` to the
+   [enrolled owner](#owner-site-setup). With optional Kit Web Push, the
+   owner opens the notification, signs in and compares the code without
+   retyping it. Otherwise they sign in at the bookmarked site and enter the code.
+   Check the mailbox, operation, exclusive UTC end date, filter, limits and
    expiry. Each review replaces the previous challenge. Approval requires
    fresh WebAuthn user verification even when signed in. The code, login,
    click, polling ID or a stored status alone cannot grant access.
@@ -793,8 +796,10 @@ Treat deployment packages, storage administration and settings as privileged.
 
 ### Owner site setup
 
-Follow the [Kit deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.1.0/deploy/README.md)
-to run it separately with its own storage and Google OAuth client. Keep
+Follow the [Kit v0.2.0 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md)
+to run it separately with its own storage and Google OAuth client. Its SDK
+is identical to the [pinned build input](#build-inputs). The v0.1.0 service
+still works with manual codes, without diagnostic IDs. Keep
 `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS` off during setup.
 Use a distinct app per guard and one fixed owner per mailbox. Configure
 these values on the guard to match the Kit registry:
@@ -861,7 +866,9 @@ local mail client at port 8081. Never proxy the enrollment route.
 **First sign-in.** On a trusted device, open the Kit directly, sign in with
 Google, select the application if prompted, create a passkey and complete
 Google confirmation. Wait for successful registration. No mail, request
-code, age cap or call from the guard to the Kit API is required.
+code, age cap or call from the guard to the Kit API is required. If the
+site reports an error, check [enrollment diagnostics](docs/approval.md#enrollment-diagnostics)
+before assuming that the guard did not save the key.
 
 **Enable separately.** For history set `historicalAccess=true`
 (`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays`. `exceptionMaxDays`

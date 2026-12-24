@@ -122,12 +122,16 @@ class Hosts(unittest.TestCase):
         self.configure.assert_called_once()
 
     def test_site_and_agent_are_disjoint_on_every_route(self):
+        correlation = secrets.token_hex(16)
+
         def request(caller, provider="aad"):
             return func.HttpRequest(method="POST", url="https://guard.example.org/", body=b"{}",
-                                    headers={"x-ms-client-principal-id": caller, "x-ms-client-principal-idp": provider})
+                                    headers={"x-ms-client-principal-id": caller, "x-ms-client-principal-idp": provider,
+                                             "x-approval-diagnostic-id": correlation})
 
         with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
-                                         MAIL_APPROVAL_SITE_OBJECT_ID="SITE"), clear=True):
+                                         MAIL_APPROVAL_SITE_OBJECT_ID="SITE"), clear=True), \
+                self.assertLogs("guard.approval", level="WARNING") as logs:
             for route in ROUTES:
                 with self.subTest(route=route):
                     self.assertEqual(getattr(function_app, route)(request("site")).status_code, 403)
@@ -139,11 +143,16 @@ class Hosts(unittest.TestCase):
             self.assertEqual(function_app.owner_enrollment(request("site")).status_code, 403)
             self.assertEqual(function_app.policy(request("site")).status_code, 403)
             self.assertEqual(function_app.policy(request("agent")).status_code, 200)
+        only_authorized, = logs.records
+        event = json.loads(only_authorized.getMessage())
+        self.assertEqual((event["diagnostic_id"], event["http_status"], event["outcome"]), (correlation, 400, "invalid"))
         self.assertEqual(dispatch("owner_enrollment", b"{}", caller="agent")[0], 404)
         self.configure.assert_not_called()
 
     def test_local_guard_provisions_a_distinct_enrollment_only_token(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
+                self.assertLogs("guard.approval", level="WARNING") as logs:
+            correlation = secrets.token_hex(16)
             token = secrets.token_urlsafe()
             no_site = local_server.application(token.encode())
             os.environ["MAIL_APPROVAL_SITE_TOKEN_FILE"] = str(Path(tmp) / "site-token")
@@ -157,6 +166,7 @@ class Hosts(unittest.TestCase):
             def send(host, auth, route="owner_enrollment", **changes):
                 env = dict(REQUEST_METHOD="POST", PATH_INFO="/api/" + route, REMOTE_ADDR="127.0.0.1",
                            HTTP_AUTHORIZATION="Bearer " + auth, CONTENT_TYPE="application/json", CONTENT_LENGTH="2",
+                           HTTP_X_APPROVAL_DIAGNOSTIC_ID=correlation,
                            HTTP_X_MS_CLIENT_PRINCIPAL_ID="site", HTTP_X_MS_CLIENT_PRINCIPAL_IDP="aad")
                 env["wsgi.input"] = io.BytesIO(b"{}")
                 status = []
@@ -167,11 +177,19 @@ class Hosts(unittest.TestCase):
             self.assertEqual(send(app, token), 403)
             self.assertEqual(send(app, site, REMOTE_ADDR="192.0.2.1"), 403)
             self.assertEqual(send(app, site, HTTP_ORIGIN="https://owner.example.org"), 403)
+            self.assertEqual(send(app, token, "policy"), 200)
+            self.assertEqual(send(app, site, REQUEST_METHOD="GET"), 405)
+            self.assertEqual(send(app, site, CONTENT_TYPE="text/plain"), 415)
             self.assertEqual(send(app, site, CONTENT_LENGTH="16385"), 413)
             self.assertEqual(send(app, site), 400)
             for route in ROUTES:
                 self.assertEqual(send(app, site, route), 401)
             self.assertEqual(send(local_server.application(token.encode()), site), 400)
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertEqual([event["http_status"] for event in events], [405, 415, 413, 400, 400])
+        for event in events:
+            self.assertEqual((event["diagnostic_id"], event["stage"], event["outcome"]),
+                             (correlation, "request", "invalid"))
         self.configure.assert_not_called()
 
     def test_older_guard_does_not_advertise_batch_tool(self):

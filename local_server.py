@@ -3,11 +3,13 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
+import time
 from http import HTTPStatus
 from pathlib import Path
 
-from guard.approval import enrollment_response, local_token
+from guard.approval import enrollment_response, local_token, log_enrollment
 from guard.http import MAX_REQUEST, ROUTES, dispatch
 
 
@@ -32,20 +34,28 @@ def application(token: bytes):
             if (not site or env.get("REMOTE_ADDR") != "127.0.0.1" or "HTTP_ORIGIN" in env
                     or not hmac.compare_digest(auth, b"Bearer " + site)):
                 return 403, {"error": "Caller not allowed."}
+            started = time.monotonic_ns()
+            diagnostic_id = env.get("HTTP_X_APPROVAL_DIAGNOSTIC_ID")
         elif not hmac.compare_digest(auth, b"Bearer " + token):
             return 401, {"error": "Authentication required."}
+
+        def reject(status, message):
+            if enrollment:
+                log_enrollment(started, diagnostic_id, status)
+            return status, {"error": message}
+
         if env["REQUEST_METHOD"] != "POST":
-            return 405, {"error": "Use POST."}
+            return reject(405, "Use POST.")
         path = env["PATH_INFO"]
         if not enrollment and path not in {"/api/" + route for route in ROUTES}:
             return 404, {"error": "Unknown operation."}
         if env.get("CONTENT_TYPE", "").partition(";")[0].lower() != "application/json":
-            return 415, {"error": "JSON required."}
+            return reject(415, "JSON required.")
         size = env.get("CONTENT_LENGTH", "")
         if not size.isdecimal() or len(size) > 6 or int(size) > MAX_REQUEST:
-            return 413, {"error": "Invalid request size."}
+            return reject(413, "Invalid request size.")
         if enrollment:
-            return enrollment_response(env["wsgi.input"].read(int(size)), azure=False)
+            return enrollment_response(env["wsgi.input"].read(int(size)), azure=False, diagnostic_id=diagnostic_id)
         return dispatch(path[5:], env["wsgi.input"].read(int(size)), local_id=local_id)
 
     def serve(env, start_response):
@@ -60,6 +70,10 @@ def application(token: bytes):
 if __name__ == "__main__":
     from waitress import serve
 
+    # Waitress prefixes root log messages. Keep just this event as raw JSON.
+    enrollment_log = logging.getLogger("guard.approval")
+    enrollment_log.addHandler(logging.StreamHandler())
+    enrollment_log.propagate = False
     token = Path(os.environ["MAIL_TOKEN_FILE"]).read_bytes().strip()
     for key in ("IMAP_USER", "IMAP_PASSWORD"):
         if key + "_FILE" in os.environ:

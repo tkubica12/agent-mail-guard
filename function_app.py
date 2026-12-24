@@ -21,7 +21,8 @@ def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
     if not os.getenv("WEBSITE_HOSTNAME") or provider != "aad" or not caller or not allowed:
         status, result = 403, {"error": "Caller not allowed."}
     elif enrollment:
-        status, result = enrollment_response(req.get_body(), azure=True)
+        status, result = enrollment_response(req.get_body(), azure=True,
+                                             diagnostic_id=req.headers.get("X-Approval-Diagnostic-Id"))
     else:
         status, result = dispatch(operation, req.get_body(), caller=caller)
     return func.HttpResponse(json.dumps(result), status_code=status, mimetype="application/json",

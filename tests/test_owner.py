@@ -60,6 +60,7 @@ class Owner(unittest.TestCase):
         config = registry(Path(env["MAIL_APPROVAL_API_TOKEN_FILE"]).read_text("ascii"),
                           Path(env["MAIL_APPROVAL_SITE_TOKEN_FILE"]).read_text("ascii"))
         self.endpoint = self.url + "/api/owner_enrollment"
+        self.diagnostic_ids = []
         config["apps"]["mail-guard"]["enrollment_url"] = self.endpoint
         with patch.dict(self.env, KIT_DB=str(Path(self.tmp) / "kit.sqlite"), KIT_ORIGIN=ORIGIN,
                         KIT_GOOGLE_CLIENT_ID=GOOGLE.client, KIT_GOOGLE_CLIENT_SECRET=secrets.token_urlsafe(),
@@ -80,6 +81,7 @@ class Owner(unittest.TestCase):
 
         def exchange(url, *, data, headers=None):
             if url == self.endpoint:
+                self.diagnostic_ids.append(headers.get("X-Approval-Diagnostic-Id"))
                 return fetch(url, data=data, headers=headers)
             self.assertEqual(url, "https://oauth2.googleapis.com/token")
             form = parse_qs(data.decode())
@@ -113,10 +115,14 @@ class Owner(unittest.TestCase):
 
     def test_enroll_before_enabling_history_then_reject_no_uv_and_deny(self):
         with patch.dict(self.env, MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false"), \
-                patch("approval_kit.client.fetch") as outbound:
+                patch("approval_kit.client.fetch") as outbound, self.assertLogs("guard.approval") as logs:
             del self.env["MAIL_APPROVAL_API_TOKEN_FILE"]
             self.enroll()
             outbound.assert_not_called()
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertEqual([e["diagnostic_id"] for e in events], self.diagnostic_ids)
+        self.assertEqual([(e["stage"], e["outcome"]) for e in events],
+                         [("login_sync", "challenge"), ("register_sync", "confirmed")])
         status, request = post("prepare_exception", **REQUEST)
         self.assertEqual(status, 200)
         config = options(self.form("/review", code=request["user_code"]))

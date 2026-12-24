@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import tempfile
 import time
 import unittest
@@ -14,6 +15,7 @@ from approval_kit.proof import encode
 from guard.approval import enrollment_response, trust
 from guard.service import Guard, Policy
 from test_exceptions import REQUEST, fixture, google, post, settings
+from test_quota import Blob
 
 HOUR = 3600
 
@@ -31,8 +33,8 @@ class Enrollment(unittest.TestCase):
         self.env.update(settings(self.enterContext(tempfile.TemporaryDirectory())))
         self.provider.calls.clear()
 
-    def sync(self, fields):
-        return enrollment_response(json.dumps(fields).encode(), azure=False)
+    def sync(self, fields, *, azure=False, diagnostic_id=None):
+        return enrollment_response(json.dumps(fields).encode(), azure=azure, diagnostic_id=diagnostic_id)
 
     def trust(self):
         return trust(azure=False)
@@ -40,6 +42,90 @@ class Enrollment(unittest.TestCase):
     def pinned(self):
         trust = self.trust()
         return (trust.store.read(trust.key) or {}).get("credential")
+
+    def check_event(self, record, stage, outcome, status, diagnostic_id=None):
+        self.assertEqual(record.levelname, "WARNING")
+        self.assertIsNone(record.exc_info)
+        self.assertIsNone(record.stack_info)
+        line = record.getMessage()
+        self.assertEqual(line.splitlines(), [line])
+        event = json.loads(line)
+        elapsed = event.pop("duration_ms")
+        self.assertIs(type(elapsed), int)
+        self.assertGreaterEqual(elapsed, 0)
+        self.assertEqual(event, dict(event="approval.enrollment", component="guard", diagnostic_id=diagnostic_id,
+                                     stage=stage, outcome=outcome, http_status=status))
+        return elapsed
+
+    def test_confirmation_requires_acknowledged_private_write(self):
+        self.env["MAIL_APPROVAL_TRUST_BLOB_URL"] = "https://example.blob.core.windows.net/trust"
+        remote = Blob()
+        correlation = secrets.token_hex(16)
+
+        def lost_ack(req, timeout):
+            response = remote(req, timeout)
+            if req.data and "credential" in json.loads(req.data):
+                raise TimeoutError("private " + req.full_url)
+            return response
+
+        with patch("guard.quota.managed_identity_token", return_value="synthetic"), \
+                patch("guard.quota.open_request", side_effect=remote), self.assertLogs(level="WARNING") as logs:
+            with patch("guard.approval.time") as clock:
+                clock.monotonic_ns.side_effect = [7_000_000, 30_999_999]
+                status, start = self.sync(login(), azure=True, diagnostic_id=correlation)
+            self.assertEqual(status, 200)
+            draft = enrollment(OWNER, start["issuer"], start["challenge"])
+            with patch("guard.quota.open_request", side_effect=lost_ack):
+                self.assertEqual(self.sync(draft, azure=True, diagnostic_id=correlation),
+                                 (503, {"error": "Enrollment unavailable."}))
+            self.assertEqual(trust(azure=True).anchor()["credential_id"], encode(OWNER.raw_id))
+            status, credential = self.sync(draft, azure=True, diagnostic_id=correlation)
+            self.assertEqual(status, 200)
+            self.assertEqual(self.sync(login(), azure=True), (200, credential))
+            self.assertEqual(self.sync(dict(draft, id_token="not a token"), azure=True)[0], 403)
+        challenge, uncertain, confirmed, existing, rejected = logs.records
+        self.assertEqual(self.check_event(challenge, "login_sync", "challenge", 200, correlation), 23)
+        self.check_event(uncertain, "register_sync", "dependency_error", 503, correlation)
+        self.check_event(confirmed, "register_sync", "confirmed", 200, correlation)
+        self.check_event(existing, "login_sync", "existing", 200)
+        self.check_event(rejected, "register_sync", "rejected", 403)
+
+    def test_diagnostic_id_never_required_echoed_or_normalized(self):
+        request = login()
+        valid = "0123456789abcdef" * 2
+        invalid = (None, valid.upper(), " " + valid, valid + "\n", valid[:-1], valid + "0",
+                   valid + "," + valid, "g" * 32, "\u0660" * 32, "private@example.org")
+        with self.assertLogs(level="WARNING") as logs:
+            status, start = self.sync(request, diagnostic_id=valid)
+            self.assertEqual(status, 200)
+            self.assertEqual(set(start), {"issuer", "challenge", "expires"})
+            for value in invalid:
+                self.assertEqual(self.sync(request, diagnostic_id=value), (200, start))
+        self.assertEqual(len(logs.records), len(invalid) + 1)
+        self.check_event(logs.records[0], "login_sync", "challenge", 200, valid)
+        for record in logs.records[1:]:
+            self.check_event(record, "login_sync", "challenge", 200)
+
+    def test_invalid_input_and_configuration_do_not_log_private_values(self):
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.sync(dict(login(), stage="private\ninjection"))[0], 400)
+            self.assertEqual(self.sync({"id_token": "private" * 3000})[0], 413)
+            del self.env["MAIL_APPROVAL_OWNER"]
+            self.assertEqual(self.sync(login())[0], 503)
+        invalid, oversized, error = logs.records
+        self.check_event(invalid, "request", "invalid", 400)
+        self.check_event(oversized, "request", "invalid", 413)
+        self.check_event(error, "login_sync", "error", 503)
+
+    def test_logging_outage_does_not_change_enrollment(self):
+        start = self.trust().sync(**login())
+        draft = enrollment(OWNER, start["issuer"], start["challenge"])
+        with patch("guard.approval.LOGGER.warning", side_effect=OSError("private")):
+            self.assertEqual(self.sync(dict(draft, id_token="invalid"))[0], 403)
+            self.assertIsNone(self.pinned())
+            status, result = self.sync(draft)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["public_key"], self.pinned()["public_key"])
 
     def test_only_a_google_confirmed_owner_registration_is_pinned(self):
         now = int(time.time())
@@ -138,7 +224,10 @@ class Enrollment(unittest.TestCase):
             fields = login()
             for _ in range(20):
                 self.assertEqual(self.sync(fields)[0], 200)
-            self.assertEqual(self.sync(fields)[0], 429)
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertEqual(self.sync(fields)[0], 429)
+            limited, = logs.records
+            self.check_event(limited, "login_sync", "limited", 429)
             self.assertEqual(keys.call_count, 20)
             clock.return_value += 60
             self.assertEqual(self.sync(fields)[0], 200)
@@ -167,9 +256,10 @@ class Enrollment(unittest.TestCase):
         start = self.trust().sync(**login())
         draft = enrollment(OWNER, start["issuer"], start["challenge"])
         with patch("approval_kit.proof.fetch", side_effect=OSError("private")), \
-                self.assertLogs(level="ERROR") as logs:
+                self.assertLogs(level="WARNING") as logs:
             self.assertEqual(self.sync(draft), (503, {"error": "Enrollment unavailable."}))
-        self.assertNotIn("private", str(logs.output))
+        outage, = logs.records
+        self.check_event(outage, "register_sync", "dependency_error", 503)
         self.assertNotIn(draft["id_token"].encode(), Path(self.env["MAIL_APPROVAL_TRUST_DB"]).read_bytes())
         with patch("time.time", return_value=start["expires"]):
             self.assertEqual(self.sync(enrollment(OWNER, start["issuer"], start["challenge"]))[0], 403)

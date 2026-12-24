@@ -41,6 +41,12 @@ class PolicyNotFound(ToolError):
     pass
 
 
+REVIEW = ("Display user_code and the fixed verification_uri. On a separate trusted device, the user "
+          "can open an optional Kit notification and compare codes after sign-in without retyping, "
+          "or enter the code at the bookmarked site. They must check the exact operation before "
+          "confirming with a passkey. Never sign in or approve for them.")
+
+
 def _call(operation: str, payload: dict) -> dict:
     try:
         base = os.environ["MAIL_GUARD_URL"].rstrip("/")
@@ -175,10 +181,9 @@ def register():
         if not directory.is_absolute() or not directory.is_dir() or directory.is_symlink():
             raise ValueError("Configure an absolute, isolated file destination")
 
-        @server.tool(name=prefix + "_prepare_attachment")
+        @server.tool(name=prefix + "_prepare_attachment", description=(
+            "Only on explicit user request: ask for one unredacted original from read. No ZIPs. " + REVIEW))
         def prepare_attachment(message_id: str, attachment_id: FileId) -> dict:
-            """Only on explicit user request: ask for one unredacted original from read. No ZIPs.
-            Present the code and fixed site to the user for separate review. Never approve for them."""
             return _call("prepare_attachment", dict(message_id=message_id, attachment_id=attachment_id))
 
         @server.tool(name=prefix + "_attachment_status")
@@ -197,8 +202,7 @@ def register():
 
     @server.tool(name=prefix + "_prepare_exception", description=(
         f"Only on explicit user request, prepare one historical search and read: up to {maximum} bodies, "
-        f"{historical['max_chars']} characters each, no files. {dates} {meaning} "
-        "Give the user the code and fixed site for review on a separate trusted device. Never approve for them."))
+        f"{historical['max_chars']} characters each, no files. {dates} {meaning} " + REVIEW))
     def prepare_exception(start_date: Annotated[str, Field(description="Inclusive. " + dates)],
                           end_date: Annotated[str, Field(description="Exclusive. " + dates)],
                           subject: Annotated[str, Field(min_length=2, max_length=80, description=meaning +

@@ -1,0 +1,131 @@
+# How Mail Guard and Approval Kit work together
+
+The **guard** controls the mailbox. **[Agent Approval Kit](https://github.com/tkubica12/agent-approval-kit)**
+lets the owner review one request on a device the agent cannot control.
+They have separate stores. The Kit's identity can only call the guard's
+enrollment endpoint. The agent has no approval tool.
+
+## Register once
+
+Sign in to the Kit with the designated Google account. The Kit uses OpenID
+Connect (authorization code, PKCE S256, state and nonce, `openid email`).
+It calls the guard's authenticated `POST /api/owner_enrollment`. Both services
+verify the signed ID token and owner independently. The guard returns a
+registration challenge or the existing public credential.
+
+For a new key, the owner creates a [WebAuthn passkey](https://www.w3.org/TR/webauthn-2/).
+A second Google sign-in binds the public credential, challenge, guard issuer,
+origin, application, audience and owner through the nonce. The guard verifies
+the registration and atomically saves the first key. The site cannot replace it.
+**Registration grants no access.** A screen asking for a request code means
+the Kit is ready for a review, not that a request exists.
+
+## One original file
+
+Suppose the owner asks for the original `invoice.csv`, not a sanitized preview.
+Reading, previewing or hitting a policy limit **never** starts this flow.
+Only an explicit request should trigger `prepare_attachment`, and the
+administrator must have [enabled originals](../REFERENCE.md#one-original).
+
+```mermaid
+sequenceDiagram
+    actor Owner
+    participant Agent
+    participant Guard as Mail Guard
+    participant Kit as Approval Kit
+    Owner->>Agent: Request the original invoice.csv
+    Agent->>Guard: prepare_attachment(message_id, attachment_id)
+    Guard->>Guard: Check policy, inspect file and save exact scope
+    Guard->>Kit: Evaluate metadata and hashes
+    Kit-->>Guard: Denied, approval required
+    Guard->>Kit: Submit one request
+    Kit-->>Guard: Pending task and code
+    Guard-->>Agent: Request ID, code, site and deadline
+    Agent-->>Owner: Show the comparison code
+    alt Kit Web Push enabled
+        Kit-->>Owner: Generic notification on a paired device
+        Owner->>Kit: Open notification, sign in and compare codes
+    else Manual review
+        Owner->>Kit: Sign in at bookmarked site and enter code
+    end
+    Owner->>Kit: Check exact file and approve with passkey
+    Agent->>Guard: attachment_status(request_id)
+    Guard->>Kit: Poll and re-evaluate approved request
+    Kit-->>Guard: Decision and signed proof
+    Guard->>Guard: Verify, consume once, reload and recheck
+    Guard-->>Agent: One original only if all checks pass
+```
+
+**What the Kit sees.** The [request](../deploy/operations.json) includes a
+caller fingerprint, application, mailbox, owner alias, purpose, expiry, message
+and attachment IDs, sanitized subject, sender, date, filename, position, type,
+format, status, size, SHA-256 and a message/policy fingerprint. Metadata can
+still be personal. The guard inspects the file with an isolated reader. It
+does **not** send the Kit file bytes, extracted text, the body or mailbox credentials.
+
+**What the owner checks.** With [optional Web Push](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md#optional-web-push)
+the Kit can send a generic alert to a paired browser for a new request.
+It contains neither the code nor file details. Installing the site and
+enabling alerts are separate choices. Open the notification, sign in if
+needed and confirm that all eight characters match the agent's code. If no
+alert arrives, enter the same code at the bookmarked site instead. In either
+case verify the caller, mailbox, file and operation. Deny unexpected requests
+or mismatches. Neither opening a notification nor knowing the code approves
+a request.
+
+**What the guard checks.** The Kit uses a subset of the
+[AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0-final.html)
+for single evaluations and an experimental
+[Access Request and Approval profile](https://openid.github.io/authzen/authzen-access-request-approval-profile-1_0.html)
+for submission, polling and re-evaluation. This is not an OAuth device grant.
+The Kit's `approved` status alone is insufficient. The guard also verifies
+the WebAuthn signature with its pinned key, requiring user presence and
+verification. The challenge binds the original request, origin, relying
+party and review nonce. This binding is specific to the Kit. A compromised
+site could misrepresent the operation: a passkey signs a challenge, not the screen.
+
+Only the same caller can collect within five minutes, polling at most once
+every five seconds. The guard consumes approval atomically **before** reloading
+the file and checking its digest, message, current policy, quotas and expiry.
+Denial, mismatch or expiry releases nothing. A lost result cannot be replayed.
+HTTP returns base64; the [MCP adapter](../REFERENCE.md#mcp) saves a new
+`.bin` and returns the path and metadata. The original is unredacted and
+untrusted. [Historical access](../REFERENCE.md#historical-access) is a
+separate opt-in for one filtered batch, never files. Both are off by default.
+
+## Enrollment diagnostics
+
+Only after authenticating the Kit does the guard emit a single warning per
+handled enrollment call. This is the entire application log message:
+
+```json
+{"event":"approval.enrollment","component":"guard","diagnostic_id":"0123456789abcdef0123456789abcdef","stage":"register_sync","outcome":"confirmed","http_status":200,"duration_ms":23}
+```
+
+| Stage | HTTP / outcome | Meaning |
+|---|---|---|
+| `login_sync` | 200 `challenge` / `existing` | Registration needed / key already pinned. |
+| `register_sync` | 200 `confirmed` | Private store acknowledged the key, including a repeat of the same registration. |
+| Either sync | 403 `rejected` | Proof could not be verified. The SDK also maps some signing-key lookup failures here. |
+| Either sync | 429 `limited` | Rate limit. |
+| Either sync | 503 `dependency_error` / `error` | Recognized I/O, database or upstream failure / other failure. A write may have succeeded. |
+| `request` | 400, 413, locally also 405 or 415 `invalid` | Invalid envelope, size, method or media type. |
+
+Match the [Kit events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md#diagnosing-sign-in)
+by the random `X-Approval-Diagnostic-Id`, stage and time. Only
+32 lowercase hex characters are accepted; missing or invalid values log as
+`null` without changing authorization or the response. Do not correlate
+on `null`. `duration_ms` measures guard processing, not the round trip.
+Calls stopped before the handler or rejected at authentication have no
+such event.
+
+**Confirmed does not mean delivered.** For example, `register_sync` can
+show `confirmed` (200) in the guard and `timeout` (0) in the Kit: the key
+was saved but the Kit did not get a response in time. Sign in again with
+the same account. `login_sync` / `existing` confirms the saved key.
+
+Locally check stderr. On Azure keep `Function.owner_enrollment.User` at
+`Warning` (the [host default](../host.json)). If diagnostic settings route
+[FunctionAppLogs](https://learn.microsoft.com/azure/azure-functions/monitor-functions#analyze-monitoring-data)
+to Log Analytics, filter `Message` for `approval.enrollment`. Do not enable
+request, URL, body or dependency tracing. Keep logs away from the agent.
