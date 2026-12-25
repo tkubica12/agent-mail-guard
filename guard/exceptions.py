@@ -1,4 +1,4 @@
-"""One bounded historical search or one specific original. Never transferable."""
+"""One bounded historical search, one specific original or a no-mail approval test."""
 
 import base64
 import hashlib
@@ -172,24 +172,49 @@ def _original(service, message_id, attachment_id):
     return approved, item.content
 
 
+def _requester(caller, local_id):
+    if not (local_id if caller is None else caller):
+        raise Unavailable()
+    principal = ["local", local_id] if caller is None else ["aad", caller.lower()]
+    return client(azure=caller is not None), principal
+
+
+def _request_id(args):
+    key = args.get("request_id")
+    if not isinstance(key, str) or not re.fullmatch("[a-zA-Z0-9_-]{32}", key):
+        raise UserError()
+    return key
+
+
+def approval_test(operation, args, caller, local_id):
+    kind = "approval_test"
+    expected = {"mode": "TEST"}
+    key = _request_id(args) if operation == "approval_test_status" else None
+    approvals, principal = _requester(caller, local_id)
+    if operation == "prepare_approval_test":
+        if not approvals.trust.anchor():
+            raise Unavailable()
+        return approvals.prepare(principal, expected, operation=kind, purpose=kind), None
+    result, expires = approvals.claim(principal, key, operation=kind, purpose=kind)
+    if expires is None:
+        return dict(status=result), None
+    if result != expected:
+        raise Unavailable()
+    return dict(status="completed", verified=True), expires
+
+
 def handle(service, operation, args, caller, local_id):
     attachment = operation in ("prepare_attachment", "attachment_status")
     if attachment and not describe(service.policy)["attachment_originals"]:
         raise PolicyError("Original files are disabled. Check policy.")
     if not attachment and not describe(service.policy)["exceptions"]["enabled"]:
         raise PolicyError("Historical access is not available. Check policy.")
-    if not (local_id if caller is None else caller):
-        raise Unavailable()
-    approvals = client(azure=caller is not None)
-    principal = ["local", local_id] if caller is None else ["aad", caller.lower()]
+    approvals, principal = _requester(caller, local_id)
     kind = "attachment" if attachment else "history"
     if operation in ("prepare_exception", "prepare_attachment"):
         approved = _original(service, **args)[0] if attachment else scope(service.policy, **args)
         return approvals.prepare(principal, approved, operation=kind, purpose=kind), None
-    key = args.get("request_id")
-    if not isinstance(key, str) or not re.fullmatch("[a-zA-Z0-9_-]{32}", key):
-        raise UserError()
-    status, expires = approvals.claim(principal, key, operation=kind, purpose=kind)
+    status, expires = approvals.claim(principal, _request_id(args), operation=kind, purpose=kind)
     if expires is None:
         return dict(status=status), None
     if attachment:

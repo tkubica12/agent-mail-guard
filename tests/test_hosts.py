@@ -89,6 +89,7 @@ class Hosts(unittest.TestCase):
             self.assertEqual(function_app.search(request(provider="other")).status_code, 403)
             self.configure.assert_not_called()
             for route in (function_app.prepare_exception, function_app.exception_status, function_app.policy,
+                          function_app.prepare_approval_test, function_app.approval_test_status,
                           function_app.attachment_preview, function_app.attachment_previews,
                           function_app.prepare_attachment, function_app.attachment_status):
                 self.assertEqual(route(request("other")).status_code, 403)

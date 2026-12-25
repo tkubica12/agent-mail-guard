@@ -443,17 +443,25 @@ class Original(unittest.TestCase):
         self.assertEqual(base64.b64decode(response["attachment"]["content_base64"]), CSV)
         self.assertNotIn("private", str(response))
 
-    def test_file_and_history_consent_cannot_cross_routes(self):
-        self.env.update(MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true")
+    def test_file_history_and_test_consent_cannot_cross_routes(self):
+        self.env.update(MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true", MAIL_APPROVAL_TEST="true")
         self.msg.date = datetime.now(timezone.utc).isoformat()
         key = self.approve()
         self.assertEqual(post("exception_status", **key)[0], 404)
+        self.assertEqual(post("approval_test_status", **key)[0], 404)
         self.assertEqual(post("attachment_status", **key)[1]["status"], "completed")
         request = post("prepare_exception", **REQUEST)[1]
         self.kit.decide(request["user_code"])
         key = dict(request_id=request["request_id"])
         self.assertEqual(post("attachment_status", **key)[0], 404)
+        self.assertEqual(post("approval_test_status", **key)[0], 404)
         self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
+        request = post("prepare_approval_test")[1]
+        self.kit.decide(request["user_code"])
+        key = dict(request_id=request["request_id"])
+        self.assertEqual(post("attachment_status", **key)[0], 404)
+        self.assertEqual(post("exception_status", **key)[0], 404)
+        self.assertEqual(post("approval_test_status", **key), (200, {"status": "completed", "verified": True}))
 
     def test_native_approval_binds_mode_and_reader_build(self):
         self.env["MAIL_CONVERTER_NATIVE"] = "true"

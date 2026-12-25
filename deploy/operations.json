@@ -1,4 +1,15 @@
 {
+  "approval_test": {
+    "purpose": "approval_test",
+    "title": {
+      "en": "Approval test only. No mail will be read, sent or changed.",
+      "cs": "Pouze test schválení. Žádná pošta se nebude číst, odesílat ani měnit."
+    },
+    "fields": {"mode": "str"},
+    "labels": {
+      "mode": {"en": "Mode (no mail access)", "cs": "Režim (bez přístupu k poště)"}
+    }
+  },
   "history": {
     "purpose": "history",
     "title": {

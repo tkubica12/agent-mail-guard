@@ -2,9 +2,11 @@
 
 import json
 import logging
+import os
 import time
 
 from approval_kit import Busy, SlowDown, Unavailable
+from approval_kit.proof import loads as strict_object
 
 from . import documents, exceptions
 from .approval import NotConfigured
@@ -15,6 +17,8 @@ from .service import Policy, configured
 MAX_REQUEST = 16 * 1024
 ROUTES = {
     "policy": set(),
+    "prepare_approval_test": set(),
+    "approval_test_status": {"request_id"},
     "prepare_exception": {"start_date", "end_date", "subject", "max_results"},
     "exception_status": {"request_id"},
     "prepare_attachment": {"message_id", "attachment_id"},
@@ -31,13 +35,16 @@ ROUTES = {
 def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
     historical = operation in ("prepare_exception", "exception_status")
     original = operation in ("prepare_attachment", "attachment_status")
+    approval_test = operation in ("prepare_approval_test", "approval_test_status")
     batch = operation == "attachment_previews"
-    if operation not in ROUTES or (historical and not exceptions.enabled()):
+    if (operation not in ROUTES or (historical and not exceptions.enabled())
+            or (approval_test and os.getenv("MAIL_APPROVAL_TEST") != "true")):
         return 404, {"error": "Unknown operation."}
     if len(raw) > MAX_REQUEST:
         return 413, {"error": "Request too large."}
     try:
-        args = json.loads(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        args = strict_object(text) if approval_test else json.loads(text)
         if not isinstance(args, dict) or args.keys() - ROUTES[operation]:
             raise ValueError()
         if operation in ("read", "attachments", "attachment_preview", "prepare_attachment") and "message_id" not in args:
@@ -47,7 +54,7 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         if batch and (not {"message_id", "attachment_ids"} <= args.keys() or
                       "max_chars" in args and type(args["max_chars"]) is not int):
             raise ValueError()
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, Unavailable):
         return 400, {"error": "Invalid JSON request."}
     if operation == "policy":
         try:
@@ -83,11 +90,13 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         return 503, {"error": "Quota unavailable."}
     expires = None
     try:
-        if not batch:
-            service = configured()
-        if historical or original:
-            result, expires = exceptions.handle(service, operation, args, caller, local_id)
+        if approval_test:
+            result, expires = exceptions.approval_test(operation, args, caller, local_id)
+        elif historical or original:
+            result, expires = exceptions.handle(configured(), operation, args, caller, local_id)
         else:
+            if not batch:
+                service = configured()
             if exceptions.enabled():
                 exceptions.check_limits(service.policy, operation, args)
             result = getattr(service, operation)(**args)
@@ -121,7 +130,8 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         return 502, {"error": "Mail service unavailable."}
     if quota:
         try:
-            messages = 0 if batch or historical or (operation == "attachment_status" and "attachment" not in result) else 1
+            status_only = operation == "attachment_status" and "attachment" not in result
+            messages = 0 if batch or historical or approval_test or status_only else 1
             quota.charge(messages=result.get("count", messages), bytes=len(json.dumps(result).encode()))
         except Exceeded:
             return 429, {"error": "Daily limit reached."}

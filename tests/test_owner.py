@@ -11,10 +11,13 @@ import tempfile
 import threading
 import time
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from kit import create_app
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -52,19 +55,22 @@ class Owner(unittest.TestCase):
         self.env = self.enterContext(patch.dict(os.environ, env, clear=True))
         self.enterContext(google())
         self.provider = fixture()
-        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(self.provider, Policy.from_env())))
+        self.configure = self.enterContext(patch("guard.http.configured",
+                                                 side_effect=lambda: Guard(self.provider, Policy.from_env())))
         token = secrets.token_urlsafe()
         self.path = Path(self.tmp) / "bearer"
         self.path.write_text(token, encoding="ascii")
         self.url = self.serve(local_server.application(token.encode()))
-        config = registry(Path(env["MAIL_APPROVAL_API_TOKEN_FILE"]).read_text("ascii"),
-                          Path(env["MAIL_APPROVAL_SITE_TOKEN_FILE"]).read_text("ascii"))
+        self.config = registry(Path(env["MAIL_APPROVAL_API_TOKEN_FILE"]).read_text("ascii"),
+                               Path(env["MAIL_APPROVAL_SITE_TOKEN_FILE"]).read_text("ascii"))
         self.endpoint = self.url + "/api/owner_enrollment"
         self.diagnostic_ids = []
-        config["apps"]["mail-guard"]["enrollment_url"] = self.endpoint
+        self.config["apps"]["mail-guard"]["enrollment_url"] = self.endpoint
+
+    def start_kit(self, **settings):
         with patch.dict(self.env, KIT_DB=str(Path(self.tmp) / "kit.sqlite"), KIT_ORIGIN=ORIGIN,
                         KIT_GOOGLE_CLIENT_ID=GOOGLE.client, KIT_GOOGLE_CLIENT_SECRET=secrets.token_urlsafe(),
-                        KIT_CONFIG=json.dumps(config)):
+                        KIT_CONFIG=json.dumps(self.config), **settings):
             app = create_app()
         self.env["MAIL_APPROVAL_BASE_URL"] = self.serve(app)
         self.browser = app.test_client()
@@ -108,12 +114,14 @@ class Owner(unittest.TestCase):
         self.assertIn('action="/review"', ready.text)
 
     def test_wrong_sign_in_cannot_start_enrollment(self):
+        self.start_kit()
         result = self.callback(self.browser.get("/login", base_url=ORIGIN), email="another@example.org")
         self.assertEqual(result.status_code, 403)
         self.assertFalse(Path(self.env["MAIL_APPROVAL_TRUST_DB"]).exists())
         self.assertFalse(self.provider.calls)
 
     def test_enroll_before_enabling_history_then_reject_no_uv_and_deny(self):
+        self.start_kit()
         with patch.dict(self.env, MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false"), \
                 patch("approval_kit.client.fetch") as outbound, self.assertLogs("guard.approval") as logs:
             del self.env["MAIL_APPROVAL_API_TOKEN_FILE"]
@@ -134,7 +142,58 @@ class Owner(unittest.TestCase):
         self.assertEqual(post("exception_status", request_id=request["request_id"]), (200, {"status": "denied"}))
         self.assertFalse(self.provider.calls)
 
+    @unittest.skipUnless(find_spec("kit.push"), "Web Push requires Approval Kit v0.2.0")
+    def test_http_approval_test_one_notification_and_no_mail(self):
+        del self.env["MAIL_BACKEND"]
+        self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_APPROVAL_TEST="true")
+        self.configure.side_effect = AssertionError("No mail access")
+        resource, = self.config["apps"]["mail-guard"]["resources"]
+        resource["operations"] = {"approval_test": resource["operations"]["approval_test"]}
+        send = self.enterContext(patch("kit.push.Push.send", autospec=True, return_value=201))
+        signing = ec.generate_private_key(ec.SECP256R1()).private_numbers().private_value
+        self.start_kit(KIT_VAPID_PRIVATE_KEY=encode(signing.to_bytes(32, "big")),
+                       KIT_VAPID_SUBJECT="mailto:notify@example.org", KIT_PUSH_ORIGINS="https://fcm.googleapis.com")
+        self.enroll()
+        device = ec.generate_private_key(ec.SECP256R1()).public_key()
+        subscription = dict(endpoint="https://fcm.googleapis.com/fcm/send/" + secrets.token_urlsafe(),
+                            keys=dict(auth=secrets.token_urlsafe(16),
+                                      p256dh=encode(device.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint))))
+        pair = self.form("/push/pair", subscription=json.dumps(subscription))
+        self.page(self.form("/push/confirm", credential=self.key.response(options(pair)["challenge"])))
+        send.assert_not_called()
+
+        def call(operation, **args):
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.path.read_text("ascii")}
+            return fetch(self.url + "/api/" + operation, data=json.dumps(args).encode(), headers=headers)
+
+        item = call("prepare_approval_test")
+        self.assertEqual(call("prepare_approval_test"), item)
+        send.assert_called_once()
+        _, target, link, _, _ = send.call_args.args
+        self.assertEqual(target, subscription)
+        self.assertNotIn(item["user_code"], link)
+        self.assertNotEqual(link, item["request_id"])
+        self.form("/logout")
+        start = self.browser.post("/open", base_url=ORIGIN, headers={"Origin": ORIGIN}, data={"link": link})
+        page = self.page(self.callback(start))
+        for text in (item["user_code"], "Approval test only", "Mode (no mail access)", "TEST", 'name="match"'):
+            self.assertIn(text, page.text)
+        self.assertEqual(self.form("/open", link=link).status_code, 403)
+        challenge = options(page)["challenge"]
+        signed = dict(challenge=challenge, credential=self.key.response(challenge))
+        self.assertEqual(self.form("/approve", **signed).status_code, 403)
+        no_uv = self.key.response(challenge, uv=False)
+        self.assertEqual(self.form("/approve", match="yes", challenge=challenge, credential=no_uv).status_code, 403)
+        self.assertEqual(self.form("/approve", match="yes", **signed).status_code, 200)
+        self.assertEqual(self.form("/approve", match="yes", **signed).status_code, 403)
+        key = dict(request_id=item["request_id"])
+        self.assertEqual(call("approval_test_status", **key), {"status": "completed", "verified": True})
+        self.assertEqual(call("approval_test_status", **key), {"status": "consumed"})
+        send.assert_called_once()
+        self.configure.assert_not_called()
+
     def test_stdio_file_preview_and_one_verified_original(self):
+        self.start_kit()
         self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false",
                         MAIL_ATTACHMENT_PREVIEWS="true", MAIL_ATTACHMENT_ORIGINALS="true")
         self.provider.messages["a"] = Message("a", "Receipt", "desk@example.org", attachments=[
@@ -200,7 +259,8 @@ class Owner(unittest.TestCase):
         asyncio.run(asyncio.wait_for(exercise(), timeout=30))
 
     def test_stdio_http_owner_and_single_retrieval(self):
-        self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000")
+        self.start_kit()
+        self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000", MAIL_APPROVAL_TEST="true")
 
         async def exercise():
             params = StdioServerParameters(

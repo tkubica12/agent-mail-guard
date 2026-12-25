@@ -34,6 +34,16 @@ def owner_enrollment(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "owner_enrollment")
 
 
+@app.route(route="prepare_approval_test", methods=["POST"])
+def prepare_approval_test(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "prepare_approval_test")
+
+
+@app.route(route="approval_test_status", methods=["POST"])
+def approval_test_status(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "approval_test_status")
+
+
 @app.route(route="search", methods=["POST"])
 def search(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "search")

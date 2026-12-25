@@ -50,6 +50,8 @@ param approvalOwnerEmail string = ''
 param approvalSiteObjectId string = ''
 @description('Client ID of the separate Kit managed identity.')
 param approvalSiteClientId string = ''
+@description('Allow an explicit HTTP approval test without mail access. Requires Kit and an enrolled owner.')
+param approvalTest bool = false
 @description('Leave off during enrollment. Requires approvalOrigin and a nonzero maxAgeDays.')
 param historicalAccess bool = false
 @minValue(1)
@@ -161,6 +163,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
           { name: 'MAIL_APPROVAL_SITE_OBJECT_ID', value: approvalSiteObjectId }
         ],
         !approvals ? [] : [{ name: 'MAIL_APPROVAL_API_RESOURCE', value: approvalApiResource }],
+        !approvalTest || !approvals ? [] : [{ name: 'MAIL_APPROVAL_TEST', value: 'true' }],
         !historicalAccess || !approvals || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }
           { name: 'MAIL_EXCEPTION_MAX_DAYS', value: string(exceptionMaxDays) }

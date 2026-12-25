@@ -20,6 +20,34 @@ the registration and atomically saves the first key. The site cannot replace it.
 **Registration grants no access.** A screen asking for a request code means
 the Kit is ready for a review, not that a request exists.
 
+## Test approval without mail
+
+After [enrollment](../REFERENCE.md#owner-site-setup), an administrator can
+temporarily enable `MAIL_APPROVAL_TEST=true` (`approvalTest` in Bicep) and
+add the `approval_test` entry from [operations.json](../deploy/operations.json)
+to the existing Kit mailbox. It can be the only operation. The guard fixes
+both action and purpose to `approval_test` and the parameters to `{"mode":"TEST"}`.
+Neither endpoint initializes a mail provider, changes mail access or adds an MCP tool.
+
+1. As the usual authenticated guard client, `POST /api/prepare_approval_test`
+   with exactly `{}`. Show the returned `user_code` and keep `request_id`.
+   This explicit step can send a real Kit notification to a paired device.
+2. Open the notification, sign in if needed and compare the eight characters
+   **without typing them**. If no alert arrives, enter the same code at the
+   bookmarked Kit site instead. Check the caller, mailbox, test-only title
+   and `TEST` value. Deny any mismatch. Approval requires a fresh passkey check.
+3. As the same client, `POST /api/approval_test_status` with only
+   `{"request_id":"<returned ID>"}`. While `pending`, wait at least five
+   seconds between polls. The guard verifies the signature with its pinned
+   key and consumes the request before returning `{"status":"completed","verified":true}`.
+   Poll the same ID once more to confirm `{"status":"consumed"}`. A denial
+   or expiry returns only `denied` or `expired` as the status.
+
+The test shares the five-minute deadline, one active slot and three new
+requests per 15 minutes with mail approvals. **Do not prepare again to check
+the result**: after collection this starts a new request. Switch the test
+off when finished. Both routes default to `404` for authenticated callers.
+
 ## One original file
 
 Suppose the owner asks for the original `invoice.csv`, not a sanitized preview.

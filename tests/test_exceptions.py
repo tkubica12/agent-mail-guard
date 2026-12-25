@@ -13,7 +13,7 @@ from flask import Flask
 
 from approval_kit import SlowDown, Unavailable
 from authenticator import GOOGLE, OWNER, GoogleIssuer, enrollment, login, sha
-from guard.approval import trust
+from guard.approval import client, trust
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import BODY, ImapBackend
@@ -110,6 +110,108 @@ class Kit:
         evaluation, _, challenge = self.review(code)
         self.finish(challenge, allow)
         return evaluation["context"]["authorization_details"][0]["parameters"]
+
+
+class ApprovalTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.env = self.enterContext(patch.dict(os.environ, settings(self.tmp), clear=True))
+        for name in ("MAIL_BACKEND", "MAIL_EXCEPTIONS", "MAIL_MAX_AGE_DAYS"):
+            del self.env[name]
+        self.enterContext(google())
+        self.kit = Kit(self, self.tmp)
+        provider = self.enterContext(patch("guard.http.configured", side_effect=AssertionError("No mail access")))
+        self.addCleanup(provider.assert_not_called)
+
+    def prepare(self):
+        status, item = post("prepare_approval_test")
+        self.assertEqual((status, item.get("status")), (200, "pending"))
+        self.assertEqual(set(item), {"status", "request_id", "user_code", "verification_uri", "interval", "expires_at"})
+        return item, dict(request_id=item["request_id"])
+
+    def test_opt_in_requires_a_caller_an_enrolled_key_and_exact_input(self):
+        policy = post("policy")
+        for flag in (None, "false", "True", "1"):
+            if flag:
+                self.env["MAIL_APPROVAL_TEST"] = flag
+            for route in ("prepare_approval_test", "approval_test_status"):
+                self.assertEqual(post(route)[0], 404)
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.assertEqual(post("policy"), policy)
+        self.assertEqual(post("prepare_approval_test")[0], 404)
+        trust(azure=False).sync(**login())
+        self.assertEqual(post("prepare_approval_test")[0], 404)
+        self.kit.enroll()
+        self.assertEqual(dispatch("prepare_approval_test", b"{}")[0], 404)
+        for field in ("owner", "description", "parameters", "mode", "purpose", "operation", "mailbox", "request_id"):
+            self.assertEqual(post("prepare_approval_test", **{field: "TEST"})[0], 400)
+        key = "a" * 32
+        for raw in (b"[]", b"{}", b'{"request_id":1}', b'{"request_id":"short"}',
+                    json.dumps(dict(request_id=key, owner="other")).encode(),
+                    ('{"request_id":"%s","request_id":"%s"}' % (key, key)).encode()):
+            self.assertEqual(dispatch("approval_test_status", raw, local_id="synthetic")[0], 400)
+        self.kit.fetch.assert_not_called()
+
+    def test_bound_verified_and_consumed_once_even_with_concurrent_polls(self):
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.kit.enroll()
+        item, key = self.prepare()
+        self.assertEqual(self.prepare()[0], item)
+        self.assertEqual(dispatch("prepare_approval_test", b"{}", local_id="other")[0], 409)
+        self.assertEqual(self.kit.decide(item["user_code"]), {"mode": "TEST"})
+        raw = json.dumps(key).encode()
+        self.assertEqual(dispatch("approval_test_status", raw, local_id="other")[0], 404)
+        for change in (dict(MAIL_APPROVAL_TEST="false"), dict(MAIL_MAILBOX_ID="another")):
+            with patch.dict(self.env, change):
+                self.assertEqual(post("approval_test_status", **key)[0], 404)
+        with ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(lambda _: post("approval_test_status", **key), range(8)))
+        self.assertEqual(replies.count((200, {"status": "completed", "verified": True})), 1)
+        self.assertEqual(sum(code == 429 or data == {"status": "consumed"} for code, data in replies), 7)
+        self.assertEqual(post("approval_test_status", **key), (200, {"status": "consumed"}))
+        self.assertEqual(dispatch("approval_test_status", raw, local_id="other")[0], 404)
+
+    def test_rejects_missing_evidence_and_even_signed_non_test_parameters(self):
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.kit.enroll()
+        item, key = self.prepare()
+        self.kit.decide(item["user_code"])
+
+        def omit_proof(*args, **kwargs):
+            reply = self.kit.call(*args, **kwargs)
+            if reply.get("decision") is True:
+                del reply["context"]["proof"]
+            return reply
+
+        self.kit.fetch.side_effect = omit_proof
+        self.assertEqual(post("approval_test_status", **key)[0], 404)
+        self.kit.fetch.side_effect = self.kit.call
+        with patch("time.time", return_value=time.time() + 301):
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "expired"}))
+            item = client(azure=False).prepare(["local", "synthetic"], {"mode": "OTHER"},
+                                               operation="approval_test", purpose="approval_test")
+            self.kit.decide(item["user_code"])
+            self.assertEqual(post("approval_test_status", request_id=item["request_id"])[0], 404)
+
+    def test_pending_denial_expiry_and_limits_without_message_charges(self):
+        self.env.update(MAIL_APPROVAL_TEST="true", MAIL_DAILY_MESSAGES="1",
+                        MAIL_QUOTA_DB=str(Path(self.tmp) / "quota.sqlite"))
+        self.kit.enroll()
+        with patch("time.time", return_value=int(time.time())) as clock:
+            item, key = self.prepare()
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "pending"}))
+            self.assertEqual(post("approval_test_status", **key)[0], 429)
+            self.kit.decide(item["user_code"], allow=False)
+            clock.return_value += item["interval"]
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "denied"}))
+            item, key = self.prepare()
+            self.kit.decide(item["user_code"])
+            clock.return_value += 300
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "expired"}))
+            item, key = self.prepare()
+            self.kit.decide(item["user_code"], allow=False)
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "denied"}))
+            self.assertEqual(post("prepare_approval_test")[0], 429)
 
 
 class Historical(unittest.TestCase):

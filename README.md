@@ -123,6 +123,8 @@ on a device the agent cannot control. Sign in with the designated Google
 account, create a passkey in the device dialog and let Google confirm it.
 Wait for the guard to verify and save it. No request, code or mail access is
 needed, and setup does not enable either kind of exception.
+You can [test approval without reading mail](docs/approval.md#test-approval-without-mail)
+before enabling either one.
 
 1. **Request.** Hitting the age limit never creates a request or sends a
    notification. On your explicit instruction, the agent makes a separate

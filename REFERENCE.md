@@ -524,6 +524,8 @@ The server chooses the mailbox and policy.
 | `/api/attachment_status` | `request_id` | Status or one approved original for an isolated client |
 | `/api/prepare_exception` | `start_date`, `end_date`, `subject`, `max_results=1` | [Historical request](#historical-access) code and polling ID, not permission |
 | `/api/exception_status` | `request_id` | Request status or one-time result |
+| `/api/prepare_approval_test` | `{}` only | [No-mail test](docs/approval.md#test-approval-without-mail): `pending`, `request_id`, `user_code`, `verification_uri`, `expires_at`, `interval` |
+| `/api/approval_test_status` | `request_id` only (32 base64url characters) | Status only, or once `{"status":"completed","verified":true}` |
 
 Example search: `{"query":"from:library@example.org newer_than:30d","max_results":5}`.
 Reuse `next_page_token` as `page_token` with the same query. Pass `id` unchanged
@@ -621,7 +623,8 @@ one message per requested ID** together before provider access, even for
 unavailable or withheld items. The final serialized JSON bytes are charged
 once before releasing any result. File preparation and collection each count as
 a message; status-only polls do not. Historical requests and polls charge operations
-and bytes but only returned rows count as messages. Retries can cost again.
+and bytes but only returned rows count as messages. Approval tests charge operations
+and bytes, never messages. Retries can cost again.
 A limit blocks the entire result (`429`); storage failure prevents release
 (`503`). A lost response does not refund charges. Quotas limit release, not
 provider or detector work.
@@ -799,7 +802,7 @@ Treat deployment packages, storage administration and settings as privileged.
 Follow the [Kit v0.2.0 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md)
 to run it separately with its own storage and Google OAuth client. Its SDK
 is identical to the [pinned build input](#build-inputs). The v0.1.0 service
-still works with manual codes, without diagnostic IDs. Keep
+still works with manual codes, without diagnostic IDs. Keep `MAIL_APPROVAL_TEST`,
 `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS` off during setup.
 Use a distinct app per guard and one fixed owner per mailbox. Configure
 these values on the guard to match the Kit registry:
@@ -817,7 +820,7 @@ starting with a letter or digit. Never repoint a mailbox alias. Use
 [operations.json](deploy/operations.json) as the resource's `operations`
 object, keeping the entries you allow. Use `{}` for enrollment only.
 Its bilingual titles, labels and
-field types define the review. `history` and `attachment` each use their
+field types define the review. `history`, `attachment` and `approval_test` each use their
 own name as purpose. Callers cannot set these bindings.
 
 **Azure Functions**
@@ -870,6 +873,13 @@ code, age cap or call from the guard to the Kit API is required. If the
 site reports an error, check [enrollment diagnostics](docs/approval.md#enrollment-diagnostics)
 before assuming that the guard did not save the key.
 
+**Optional [no-mail test](docs/approval.md#test-approval-without-mail).**
+Set `approvalTest=true` (`MAIL_APPROVAL_TEST=true`) only with a pinned
+owner key and the Kit API configured. The test uses the same client
+authentication, [decision verification](#decision-verification) and limits
+as mail approvals, but requires neither mail feature. It is HTTP-only and
+does not appear in `/api/policy` or MCP.
+
 **Enable separately.** For history set `historicalAccess=true`
 (`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays`. `exceptionMaxDays`
 (`MAIL_EXCEPTION_MAX_DAYS`) defaults to 31 (1–366); `exceptionMaxResults`
@@ -894,6 +904,9 @@ PYTHONPATH="$KIT_DIR" python -m unittest discover -s tests -v
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
+For the notification test, use a Kit v0.2.0 checkout containing the pinned
+SDK commit and its local requirements. The test replaces the push transport;
+on v0.1.0 it is skipped.
 For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
 to the dedicated absolute [reader dependency directory](#converter-host)
 and run the suite as an unprivileged user. It exercises all five formats
