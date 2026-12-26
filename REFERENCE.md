@@ -525,7 +525,7 @@ The server chooses the mailbox and policy.
 | `/api/prepare_exception` | `start_date`, `end_date`, `subject`, `max_results=1` | [Historical request](#historical-access) code and polling ID, not permission |
 | `/api/exception_status` | `request_id` | Request status or one-time result |
 | `/api/prepare_approval_test` | `{}` only | [No-mail test](docs/approval.md#test-approval-without-mail): `pending`, `request_id`, `user_code`, `verification_uri`, `expires_at`, `interval` |
-| `/api/approval_test_status` | `request_id` only (32 base64url characters) | Status only, or once `{"status":"completed","verified":true}` |
+| `/api/approval_test_status` | `request_id` only (32 base64url characters) **or** exactly `{"diagnostic":true}` without a query string | Status only, or once `{"status":"completed","verified":true}`. The [phone-free check](docs/approval.md#check-connectivity-without-a-phone) can return only `{"status":"reachable"}` on success. |
 
 Example search: `{"query":"from:library@example.org newer_than:30d","max_results":5}`.
 Reuse `next_page_token` as `page_token` with the same query. Pass `id` unchanged
@@ -624,7 +624,9 @@ unavailable or withheld items. The final serialized JSON bytes are charged
 once before releasing any result. File preparation and collection each count as
 a message; status-only polls do not. Historical requests and polls charge operations
 and bytes but only returned rows count as messages. Approval tests charge operations
-and bytes, never messages. Retries can cost again.
+and bytes, never messages. A diagnostic costs one operation and 23 response
+bytes on success. One internal GET retry does not charge again. Separate
+client requests can cost again.
 A limit blocks the entire result (`429`); storage failure prevents release
 (`503`). A lost response does not refund charges. Quotas limit release, not
 provider or detector work.
@@ -791,6 +793,10 @@ remain until expiry. A `404` is not `pending`. See
 further action. A bound terminal replay reads the existing status without a
 Kit call or rewriting the approval record. Reserving an active poll and
 consuming a grant still require acknowledged writes.
+The guard uses a bounded, reusable connection for task GETs, including
+one possible recovery on a dropped connection or timeout before a response.
+The pinned SDK still owns the claim, re-evaluation, verification and
+consumption. Never retry the whole operation to recover a lost result.
 For active features `/api/policy` checks local settings, not enrollment or
 network reachability. Missing required settings return `503`.
 
@@ -880,11 +886,13 @@ site reports an error, check [enrollment diagnostics](docs/approval.md#enrollmen
 before assuming that the guard did not save the key.
 
 **Optional [no-mail test](docs/approval.md#test-approval-without-mail).**
-Set `approvalTest=true` (`MAIL_APPROVAL_TEST=true`) only with a pinned
-owner key and the Kit API configured. The test uses the same client
-authentication, [decision verification](#decision-verification) and limits
-as mail approvals, but requires neither mail feature. It is HTTP-only and
-does not appear in `/api/policy` or MCP.
+With the Kit API configured, temporarily set `approvalTest=true`
+(`MAIL_APPROVAL_TEST=true`). The full test requires a pinned owner key and
+uses the same client authentication, [decision verification](#decision-verification)
+and limits as mail approvals, but requires neither mail feature. To check
+only the authenticated path to Kit v0.2.1 without a phone or a key lookup,
+use the [diagnostic body](docs/approval.md#check-connectivity-without-a-phone)
+instead of preparing a test. Neither mode appears in `/api/policy` or MCP.
 
 **Enable separately.** For history set `historicalAccess=true`
 (`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays`. `exceptionMaxDays`
@@ -912,7 +920,8 @@ Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
 For the notification test, use a Kit v0.2.1 or v0.2.0 checkout containing the pinned
 SDK commit and its local requirements. The test replaces the push transport;
-on v0.1.0 it is skipped.
+on v0.1.0 it is skipped. Use v0.2.1 for the phone-free check against the
+read-only Kit API. Polling fault tests use only synthetic local peers.
 For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
 to the dedicated absolute [reader dependency directory](#converter-host)
 and run the suite as an unprivileged user. It exercises all five formats

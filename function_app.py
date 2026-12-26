@@ -23,8 +23,11 @@ def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
     elif enrollment:
         status, result = enrollment_response(req.get_body(), azure=True,
                                              diagnostic_id=req.headers.get("X-Approval-Diagnostic-Id"))
+    elif operation == "approval_test_status" and req.method != "POST":
+        status, result = 405, {"error": "Use POST."}
     else:
-        status, result = dispatch(operation, req.get_body(), caller=caller)
+        status, result = dispatch(operation, req.get_body(), caller=caller,
+                                  has_query=bool(req.params or req.url.partition("?")[2]))
     return func.HttpResponse(json.dumps(result), status_code=status, mimetype="application/json",
                              headers={"Cache-Control": "no-store"})
 

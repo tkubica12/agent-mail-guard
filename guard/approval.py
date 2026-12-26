@@ -13,7 +13,10 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 from approval_kit import Busy, Client, SlowDown, Trust, Unavailable
+from approval_kit.client import REQUESTS
+from approval_kit.proof import require
 
+from . import poll
 from .azure import managed_identity_token
 from .quota import BlobStore, Exceeded, SQLiteStore
 
@@ -39,7 +42,7 @@ def _failure(exc):
     cause = exc.__context__ if isinstance(exc, (Unavailable, Busy, SlowDown)) and exc.__suppress_context__ else exc
     if isinstance(cause, HTTPError):
         code = cause.code
-        if type(code) is int and code in (400, 401, 403, 404, 409, 429, 500, 502, 503, 504):
+        if type(code) is int and code in (200, 301, 302, 303, 307, 308, 400, 401, 403, 404, 409, 429, 500, 502, 503, 504):
             return "http_error", code
         return "http_error", None
     if isinstance(cause, TimeoutError) or isinstance(cause, URLError) and isinstance(cause.reason, TimeoutError):
@@ -66,6 +69,8 @@ class Collection:
         self.elapsed = dict.fromkeys(("quota", "store", "identity", "poll", "reevaluate"))
         self.stage = "request"
         self.failure = self.kit_http_status = None
+        self.diagnostic = False
+        self.attempts = []
 
     @contextmanager
     def measure(self, stage):
@@ -87,13 +92,21 @@ class Collection:
         stage = self.stage
         if code == 200:
             stage = "total"
-            outcome = status if status in ("pending", "completed", "denied", "expired", "consumed") else "error"
+            valid = ("reachable",) if self.diagnostic else ("pending", "completed", "denied", "expired", "consumed")
+            outcome = status if status in valid else "error"
         else:
             outcome = self.failure or {400: "invalid", 404: "rejected", 409: "busy", 413: "invalid",
                                        422: "rejected", 429: "limited"}.get(code, "error")
         timings = {name + "_ms": ns // 1_000_000 if ns is not None else None for name, ns in self.elapsed.items()}
+        empty = (None, None, None, None)
+        first_phase, first_outcome, first_ms, reused = self.attempts[0] if self.attempts else empty
+        retry_phase, retry_outcome, retry_ms, _ = self.attempts[1] if len(self.attempts) == 2 else empty
         _emit(dict(event="approval.status", component="guard", stage=stage, outcome=outcome,
                    http_status=code, kit_http_status=self.kit_http_status,
+                   diagnostic=self.diagnostic, attempts=len(self.attempts), reused=reused,
+                   first_phase=first_phase, first_outcome=first_outcome, first_ms=first_ms,
+                   retry_phase=retry_phase, retry_outcome=retry_outcome, retry_ms=retry_ms,
+                   recovered=retry_outcome == "ok" and code == 200 and outcome != "error",
                    duration_ms=(time.monotonic_ns() - self.started) // 1_000_000, **timings))
 
 
@@ -124,14 +137,43 @@ class _ClaimStore:
 
 
 class _StatusClient(Client):
-    def _call(self, path, body=None, *, key=None):
-        # Delegate the entire exchange, including authentication, to the pinned SDK.
+    def _read(self, path):
         collection = self.trust.store.collection
+        with collection.measure("poll"):
+            end = collection.started / 1_000_000_000 + poll.BUDGET
+            if collection.deadline is not None:
+                end = min(end, time.monotonic() + (collection.deadline - time.time()))
+            token = self.token(end) if callable(self.token) else self.token
+            try:
+                reply = poll.read(self.base, path, token, end, collection)
+            except HTTPError as exc:
+                if exc.code == 429:
+                    raise SlowDown() from None
+                if exc.code == 409:
+                    raise Busy() from None
+                raise Unavailable() from None
+            except (OSError, HTTPException, ValueError):
+                raise Unavailable() from None
+        collection.kit_http_status = 403 if collection.diagnostic else 200
+        collection.stage = "check"
+        return reply
+
+    def diagnose(self):
+        require(self.trust.store.collection.diagnostic)
+        self._read(REQUESTS + "/" + secrets.token_urlsafe(24))
+
+    def _call(self, path, body=None, *, key=None):
+        # Only replace the task GET. The SDK still owns claim, proof and every POST.
+        if body is None:
+            require(key is None)
+            return self._read(path)
+        collection = self.trust.store.collection
+        require(time.time() < collection.deadline)
         collection.kit_http_status = None
-        with collection.measure("poll" if body is None else "reevaluate"):
+        with collection.measure("reevaluate"):
             reply = super()._call(path, body, key=key)
         collection.kit_http_status = 200
-        collection.stage = "check" if body is None else "verify"
+        collection.stage = "verify"
         return reply
 
 
@@ -176,8 +218,10 @@ def client(*, azure, collection=None):
             if not re.fullmatch(RESOURCE, resource):
                 raise NotConfigured("Invalid approval API resource")
 
-            def token():
+            def token(end=None):
                 with collection.measure("identity") if collection else nullcontext():
+                    if end is not None:
+                        return poll.before(end, managed_identity_token, resource)
                     return managed_identity_token(resource)
 
             base_url = None

@@ -13,7 +13,7 @@ FILES = (
     "function_app.py", "host.json", "requirements.txt", "guard/__init__.py", "guard/azure.py",
     "guard/gmail.py", "guard/http.py", "guard/imap.py", "guard/model.py", "guard/numbers.py",
     "guard/query.py", "guard/sanitizer.py", "guard/service.py", "guard/text.py", "guard/detector.py", "guard/quota.py",
-    "guard/approval.py", "guard/exceptions.py", "guard/pickup.py", "guard/documents.py",
+    "guard/approval.py", "guard/poll.py", "guard/exceptions.py", "guard/pickup.py", "guard/documents.py",
 )
 
 

@@ -19,14 +19,19 @@ from urllib.parse import parse_qs, urlsplit
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from kit import create_app
+from kit.store import State
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from waitress import create_server
 
 import local_server
+from approval_kit import SlowDown
 from approval_kit.proof import encode, fetch
 from authenticator import GOOGLE, TestKey, sha
+from guard import poll
+from guard.approval import client
 from guard.model import Attachment, Message
+from guard.quota import configured_quota
 from guard.service import Guard, Policy
 from test_documents import CSV, parsed
 from test_exceptions import ORIGIN, REQUEST, fixture, google, post, registry, settings
@@ -73,6 +78,7 @@ class Owner(unittest.TestCase):
                         KIT_CONFIG=json.dumps(self.config), **settings):
             app = create_app()
         self.env["MAIL_APPROVAL_BASE_URL"] = self.serve(app)
+        self.addCleanup(poll.close_idle)
         self.browser = app.test_client()
 
     def form(self, path, **data):
@@ -142,6 +148,42 @@ class Owner(unittest.TestCase):
         self.assertEqual(post("exception_status", request_id=request["request_id"]), (200, {"status": "denied"}))
         self.assertFalse(self.provider.calls)
 
+    @unittest.skipUnless(hasattr(State, "request"), "Read-only polling requires Kit v0.2.1")
+    def test_http_diagnostic_only_reads_and_charges(self):
+        del self.env["MAIL_BACKEND"]
+        self.env.update(MAIL_APPROVAL_TEST="true", MAIL_EXCEPTIONS="false", MAIL_DAILY_OPERATIONS="2",
+                        MAIL_DAILY_BYTES="46", MAIL_DAILY_MESSAGES="1", MAIL_QUOTA_DB=str(Path(self.tmp) / "quota"))
+        self.start_kit()
+        state = self.browser.application.extensions["approval_state"]
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.path.read_text("ascii")}
+
+        def check():
+            return fetch(self.url + "/api/approval_test_status", data=b'{"diagnostic":true}', headers=headers)
+
+        with patch.object(state, "request", wraps=state.request) as lookups, \
+                patch.object(state.store, "update", wraps=state.store.update) as writes, \
+                patch("approval_kit.client.fetch") as sdk_post, self.assertLogs("guard.approval") as logs:
+            self.assertEqual(check(), {"status": "reachable"})
+            self.assertEqual(check(), {"status": "reachable"})
+            self.assertRaises(SlowDown, check)
+        sdk_post.assert_not_called()
+        writes.assert_not_called()
+        self.configure.assert_not_called()
+        self.assertFalse(Path(self.env["MAIL_APPROVAL_TRUST_DB"]).exists())
+        quota = configured_quota(None)
+        self.assertEqual(quota.store.read(quota.key), dict(operations=2, bytes=46, messages=0))
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertEqual([(e["http_status"], e["kit_http_status"], e["outcome"], e["attempts"], e["reused"])
+                          for e in events], [(200, 403, "reachable", 1, False), (200, 403, "reachable", 1, True),
+                                             (429, None, "limited", 0, None)])
+        self.assertTrue(all(e["diagnostic"] and e["store_ms"] is None and not e["recovered"] for e in events))
+        self.assertEqual(lookups.call_count, 2)
+        ids = {c.args[0] for c in lookups.call_args_list}
+        self.assertEqual(len(ids), 2)
+        for key in ids:
+            self.assertRegex(key, r"^[A-Za-z0-9_-]{32}$")
+            self.assertNotIn(key, str(logs.output))
+
     @unittest.skipUnless(find_spec("kit.push"), "Web Push requires Approval Kit v0.2.0")
     def test_http_approval_test_one_notification_and_no_mail(self):
         del self.env["MAIL_BACKEND"]
@@ -169,6 +211,11 @@ class Owner(unittest.TestCase):
         item = call("prepare_approval_test")
         key = dict(request_id=item["request_id"])
         self.assertEqual(call("approval_test_status", **key), {"status": "pending"})
+        if hasattr(State, "request"):
+            api = client(azure=False)
+            saved = api.trust.store.read(api.key)
+            self.assertEqual(call("approval_test_status", diagnostic=True), {"status": "reachable"})
+            self.assertEqual(api.trust.store.read(api.key), saved)
         send.assert_called_once()
         _, target, link, _, _ = send.call_args.args
         self.assertEqual(target, subscription)

@@ -435,12 +435,14 @@ class Original(unittest.TestCase):
         self.env.update(MAIL_EXCEPTIONS="true")
         self.assertEqual(post("exception_status", **key)[0], 422)
         self.env.update(MAIL_EXCEPTIONS="false")
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        self.g.provider.calls.clear()
+        with self.kit.dropped_poll(self, key), ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(lambda _: post("attachment_status", **key), range(8)))
         self.assertEqual(sum(status == 429 or payload == {"status": "consumed"} for status, payload in results), 7)
         self.assertEqual(post("attachment_status", **key), (200, {"status": "consumed"}))
         response, = [r for status, r in results if status == 200 and r["status"] == "completed"]
         self.assertEqual(base64.b64decode(response["attachment"]["content_base64"]), CSV)
+        self.assertEqual(self.g.provider.calls, [("test", True)])
         self.assertNotIn("private", str(response))
 
     def test_file_history_and_test_consent_cannot_cross_routes(self):

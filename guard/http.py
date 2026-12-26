@@ -21,7 +21,7 @@ APPROVAL_TEST = ("prepare_approval_test", "approval_test_status")
 ROUTES = {
     "policy": set(),
     "prepare_approval_test": set(),
-    "approval_test_status": {"request_id"},
+    "approval_test_status": {"request_id", "diagnostic"},
     "prepare_exception": {"start_date", "end_date", "subject", "max_results"},
     "exception_status": {"request_id"},
     "prepare_attachment": {"message_id", "attachment_id"},
@@ -35,19 +35,20 @@ ROUTES = {
 }
 
 
-def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
+def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None,
+             has_query: bool = False) -> tuple[int, dict]:
     if (operation not in ROUTES or (operation in HISTORY and not exceptions.enabled())
             or (operation in APPROVAL_TEST and os.getenv("MAIL_APPROVAL_TEST") != "true")):
         return 404, {"error": "Unknown operation."}
     collection = Collection() if operation in ("approval_test_status", "exception_status", "attachment_status") else None
-    code, result = _dispatch(operation, raw, caller, local_id, collection)
+    code, result = _dispatch(operation, raw, caller, local_id, collection, has_query)
     if (collection and (caller or local_id)
             and (operation != "attachment_status" or os.getenv("MAIL_ATTACHMENT_ORIGINALS") == "true")):
         collection.log(code, result.get("status"))
     return code, result
 
 
-def _dispatch(operation, raw, caller, local_id, collection):
+def _dispatch(operation, raw, caller, local_id, collection, has_query):
     historical = operation in HISTORY
     original = operation in ("prepare_attachment", "attachment_status")
     approval_test = operation in APPROVAL_TEST
@@ -59,6 +60,10 @@ def _dispatch(operation, raw, caller, local_id, collection):
         args = strict_object(text) if approval_test else json.loads(text)
         if not isinstance(args, dict) or args.keys() - ROUTES[operation]:
             raise ValueError()
+        if operation == "approval_test_status" and "diagnostic" in args:
+            if has_query or len(args) != 1 or args["diagnostic"] is not True:
+                raise ValueError()
+            collection.diagnostic = True
         if operation in ("read", "attachments", "attachment_preview", "prepare_attachment") and "message_id" not in args:
             raise ValueError()
         if operation in ("prepare_attachment", "attachment_preview") and "attachment_id" not in args:

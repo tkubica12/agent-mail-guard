@@ -2,18 +2,21 @@ import io
 import json
 import os
 import secrets
+import ssl
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 
 from flask import Flask
 
 from approval_kit import SlowDown, Unavailable
+from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import fetch
 from authenticator import GOOGLE, OWNER, GoogleIssuer, enrollment, login, sha
 from guard.approval import client, trust
@@ -66,6 +69,13 @@ def registry(api_token, enrollment_token):
     return dict(users={"owner": {"email": GOOGLE.email}}, apps={"mail-guard": app})
 
 
+def http_reply(code, body, headers=b"Content-Type: application/json\r\n"):
+    data = f"HTTP/1.1 {code} Test\r\n".encode() + headers + b"\r\n" + body
+    response = HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(data))))
+    response.begin()
+    return response
+
+
 class Kit:
     """Exercise the Kit API and decision logic with separate stores, without a network."""
 
@@ -84,6 +94,21 @@ class Kit:
         self.app.register_blueprint(routes(self.policy, self.state))
         self.app.register_error_handler(Unavailable, lambda exc: ({"error": "invalid"}, 403))
         self.fetch = case.enterContext(patch("approval_kit.client.fetch", side_effect=self.call))
+        case.enterContext(patch("guard.poll._connection", side_effect=self.connection))
+
+    def connection(self, base, end):
+        assert base == ORIGIN
+        connection = Mock()
+
+        def receive():
+            (method, path), options = connection.request.call_args
+            assert method == "GET"
+            connection.sock = None
+            reply = self.fetch(base + path, data=None, headers=options["headers"], status=200)
+            return reply if isinstance(reply, HTTPResponse) else http_reply(200, json.dumps(reply).encode())
+
+        connection.getresponse.side_effect = receive
+        return connection
 
     def call(self, url, *, data, headers, status):
         assert url.startswith(ORIGIN + "/access/")
@@ -91,6 +116,24 @@ class Kit:
         if response.status_code != status:
             raise Unavailable()
         return response.json
+
+    @contextmanager
+    def dropped_poll(self, case, key):
+        def lose_first(*args, **kwargs):
+            reply = self.call(*args, **kwargs)
+            if self.fetch.call_count == 1:
+                raise ConnectionResetError()
+            return reply
+
+        self.fetch.reset_mock()
+        self.fetch.side_effect = lose_first
+        try:
+            yield
+        finally:
+            self.fetch.side_effect = self.call
+        lookup = (ORIGIN + REQUESTS + "/" + key["request_id"], True)
+        case.assertEqual([(call.args[0], call.kwargs["data"] is None) for call in self.fetch.call_args_list],
+                         [lookup, lookup, (ORIGIN + EVALUATE, False)])
 
     def enroll(self, azure=False):
         authority = trust(azure=azure)
@@ -141,12 +184,16 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual(line.splitlines(), [line])
         data = json.loads(line)
         timings = {name: data.pop(name) for name in
-                   ("duration_ms", "quota_ms", "store_ms", "identity_ms", "poll_ms", "reevaluate_ms")}
+                   ("duration_ms", "quota_ms", "store_ms", "identity_ms", "poll_ms", "reevaluate_ms",
+                    "first_ms", "retry_ms")}
         self.assertIs(type(timings["duration_ms"]), int)
         for value in timings.values():
             if value is not None:
                 self.assertIs(type(value), int)
                 self.assertTrue(0 <= value <= timings["duration_ms"])
+        timings.update({name: data.pop(name) for name in ("diagnostic", "attempts", "reused", "first_phase",
+                        "first_outcome", "retry_phase", "retry_outcome", "recovered")})
+        self.assertIs(timings["diagnostic"], False)
         self.assertEqual(data, dict(event="approval.status", component="guard", stage=stage,
                                     outcome=outcome, http_status=code, kit_http_status=kit_code))
         return timings
@@ -187,13 +234,14 @@ class ApprovalTest(unittest.TestCase):
         for change in (dict(MAIL_APPROVAL_TEST="false"), dict(MAIL_MAILBOX_ID="another")):
             with patch.dict(self.env, change):
                 self.assertEqual(post("approval_test_status", **key)[0], 404)
-        with self.assertLogs("guard.approval") as logs, ThreadPoolExecutor(4) as pool:
+        with self.kit.dropped_poll(self, key), self.assertLogs("guard.approval") as logs, ThreadPoolExecutor(4) as pool:
             replies = list(pool.map(lambda _: post("approval_test_status", **key), range(8)))
         self.assertEqual(replies.count((200, {"status": "completed", "verified": True})), 1)
         self.assertEqual(sum(code == 429 or data == {"status": "consumed"} for code, data in replies), 7)
         events = [json.loads(record.getMessage()) for record in logs.records]
         self.assertEqual(len(events), 8)
         self.assertEqual([e["outcome"] for e in events if e["reevaluate_ms"] is not None], ["completed"])
+        self.assertEqual([e["outcome"] for e in events if e["recovered"]], ["completed"])
         self.assertEqual(post("approval_test_status", **key), (200, {"status": "consumed"}))
         self.assertEqual(dispatch("approval_test_status", raw, local_id="other")[0], 404)
 
@@ -202,37 +250,70 @@ class ApprovalTest(unittest.TestCase):
         self.kit.enroll()
         item, key = self.prepare()
         private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token
-        self.kit.fetch.side_effect = fetch  # Exercise the pinned SDK down to the HTTP opener.
-        with patch("time.time", return_value=int(time.time())) as clock, patch("guard.approval.time") as timer:
-            timer.monotonic_ns.return_value = 0
-            for fault, elapsed, stage, reason, observed in (
-                (TimeoutError(private), 4, "poll", "timeout", None),
-                (URLError(TimeoutError(private)), 8, "poll", "timeout", None),
-                (ConnectionResetError(private), 7, "poll", "transport", None),
-                (HTTPError(private, 404, private, {}, None), 10500, "poll", "http_error", 404),
-                (HTTPError(private, 503, private, {}, None), 24, "poll", "http_error", 503),
-                (b"not json", 2, "poll", "rejected", None),
-                (b'{"task":{"status":"pending"}}', 6, "check", "rejected", 200),
+        with patch("time.time", return_value=int(time.time())) as clock:
+            for fault, count, stage, reason, observed in (
+                (TimeoutError(private), 2, "poll", "timeout", None),
+                (URLError(TimeoutError(private)), 1, "poll", "timeout", None),
+                (ConnectionResetError(private), 2, "poll", "transport", None),
+                (ssl.SSLCertVerificationError(private), 1, "poll", "transport", None),
+                (http_reply(404, private.encode()), 1, "poll", "http_error", 404),
+                (http_reply(503, private.encode()), 1, "poll", "http_error", 503),
+                (http_reply(200, b"not json"), 1, "poll", "rejected", None),
+                (http_reply(200, b'{"task":{"status":"pending"}}'), 1, "check", "rejected", 200),
             ):
-                def failed_get(request, timeout):
-                    self.assertEqual(request.get_method(), "GET")
-                    timer.monotonic_ns.return_value += elapsed * 1_000_000
-                    if isinstance(fault, Exception):
-                        raise fault
-                    response = io.BytesIO(fault)
-                    response.status = 200
-                    return response
-
-                with self.subTest(reason=reason, elapsed=elapsed), \
-                        patch("urllib.request.OpenerDirector.open", side_effect=failed_get) as call, \
-                        self.assertLogs("guard.approval") as logs:
+                self.kit.fetch.reset_mock()
+                self.kit.fetch.side_effect = [fault] * count
+                with self.subTest(reason=reason, count=count), self.assertLogs("guard.approval") as logs:
                     self.assertEqual(post("approval_test_status", **key),
                                      (404, {"error": "Request unavailable. No access granted."}))
-                    call.assert_called_once()
+                    self.assertEqual(self.kit.fetch.call_count, count)
                 timing = self.event(logs, stage, reason, 404, observed)
-                self.assertEqual((timing["poll_ms"], timing["duration_ms"]), (elapsed, elapsed))
+                self.assertEqual(timing["attempts"], count)
+                self.assertIs(timing["recovered"], False)
+                self.assertIsNotNone(timing["first_ms"])
+                self.assertEqual(timing["retry_ms"] is not None, count == 2)
                 self.assertIsNone(timing["reevaluate_ms"])
+                self.assertNotIn(item["user_code"], str(logs.output))
+                self.assertNotIn(item["request_id"], str(logs.output))
+                self.assertNotIn(self.kit.token, str(logs.output))
                 clock.return_value += item["interval"]
+
+    def test_no_retry_at_expiry_or_after_losing_the_evaluation_post(self):
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.kit.enroll()
+        with patch("time.time", return_value=int(time.time())) as clock:
+            _, key = self.prepare()
+
+            def expired(*args, **kwargs):
+                clock.return_value += 300
+                raise TimeoutError()
+
+            self.kit.fetch.reset_mock()
+            self.kit.fetch.side_effect = expired
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("approval_test_status", **key)[0], 404)
+            self.assertEqual(self.event(logs, "poll", "timeout", 404)["attempts"], 1)
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "expired"}))
+            self.kit.fetch.assert_called_once()
+
+            self.kit.fetch.side_effect = self.kit.call
+            item, key = self.prepare()
+            self.kit.decide(item["user_code"])
+
+            def lost(*args, **kwargs):
+                send = fetch if kwargs["data"] is not None else self.kit.call
+                return send(*args, **kwargs)
+
+            self.kit.fetch.reset_mock()
+            self.kit.fetch.side_effect = lost
+            with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError()) as outgoing, \
+                    self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("approval_test_status", **key)[0], 404)
+            outgoing.assert_called_once()
+            self.assertEqual(outgoing.call_args.args[0].get_method(), "POST")
+            self.assertEqual(self.event(logs, "reevaluate", "timeout", 404)["attempts"], 1)
+            self.assertEqual(self.kit.fetch.call_count, 2)
+            self.assertEqual(post("approval_test_status", **key)[0], 429)
 
     def test_pending_cannot_outlive_the_local_deadline(self):
         self.env["MAIL_APPROVAL_TEST"] = "true"
@@ -500,7 +581,7 @@ class Historical(unittest.TestCase):
             with patch.dict(self.env, MAIL_MAILBOX_ID="other"):
                 self.assertEqual(post("exception_status", "first", **key)[0], 404)
             self.assertEqual(post("exception_status", "first", **key, subject="Changed")[0], 400)
-            with ThreadPoolExecutor(4) as pool:
+            with self.kit.dropped_poll(self, key), ThreadPoolExecutor(4) as pool:
                 outcomes = list(pool.map(lambda _: post("exception_status", "FIRST", **key), range(8)))
             self.assertEqual(sum("emails" in payload for _, payload in outcomes), 1)
             self.assertEqual(sum(status == 429 or payload == {"status": "consumed"} for status, payload in outcomes), 7)

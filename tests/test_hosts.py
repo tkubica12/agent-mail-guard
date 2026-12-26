@@ -122,6 +122,50 @@ class Hosts(unittest.TestCase):
         self.assertEqual(status, [401, 401, 200, 405, 404])
         self.configure.assert_called_once()
 
+    def test_diagnostic_requires_enabled_authenticated_post_without_query_or_other_fields(self):
+        raw = b'{"diagnostic":true}'
+        route = "approval_test_status"
+        path = "/api/" + route
+
+        def azure(who="agent", query="", method="POST", params=None):
+            req = func.HttpRequest(method=method, url="https://guard.example.org" + path + query, params=params,
+                                   body=raw, headers={"x-ms-client-principal-id": who, "x-ms-client-principal-idp": "aad"})
+            return function_app.approval_test_status(req).status_code
+
+        with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
+                                         MAIL_APPROVAL_SITE_OBJECT_ID="site"), clear=True), \
+                patch("guard.exceptions.client") as api, self.assertNoLogs("guard.approval"):
+            self.assertEqual(azure(), 404)
+            os.environ["MAIL_APPROVAL_TEST"] = "true"
+            for who in ("", "other", "site"):
+                self.assertEqual(azure(who), 403)
+            self.assertEqual(azure(method="GET"), 405)
+            self.assertEqual(dispatch(route, raw)[0], 404)
+            api.assert_not_called()
+        with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
+                                         MAIL_APPROVAL_TEST="true"), clear=True), patch("guard.exceptions.client") as api:
+            self.assertEqual(azure(query="?id=ignored"), 400)
+            self.assertEqual(azure(params={"id": "ignored"}), 400)
+            token = secrets.token_urlsafe()
+            app = local_server.application(token.encode())
+            status = []
+            for auth in ("", "Bearer " + token):
+                env = dict(REQUEST_METHOD="POST", PATH_INFO=path, CONTENT_TYPE="application/json",
+                           HTTP_AUTHORIZATION=auth, HTTP_X_MS_CLIENT_PRINCIPAL_ID="agent",
+                           QUERY_STRING="extra=1", CONTENT_LENGTH=str(len(raw)))
+                env["wsgi.input"] = io.BytesIO(raw)
+                app(env, lambda code, _: status.append(int(code[:3])))
+            self.assertEqual(status, [401, 400])
+            for value in [1, "true", False, None, {}, []]:
+                self.assertEqual(dispatch(route, json.dumps({"diagnostic": value}).encode(), caller="agent")[0], 400)
+            for body in [b'{"diagnostic":true,"diagnostic":true}', b'{"diagnostic":true,"id":null}',
+                         json.dumps(dict(diagnostic=True, request_id="x"*32)).encode()]:
+                self.assertEqual(dispatch(route, body, caller="agent")[0], 400)
+            for other in ("prepare_approval_test", "attachment_status", "prepare_attachment"):
+                self.assertEqual(dispatch(other, raw, caller="agent")[0], 400)
+            api.assert_not_called()
+        self.configure.assert_not_called()
+
     def test_site_and_agent_are_disjoint_on_every_route(self):
         correlation = secrets.token_hex(16)
 

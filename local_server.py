@@ -56,7 +56,8 @@ def application(token: bytes):
             return reject(413, "Invalid request size.")
         if enrollment:
             return enrollment_response(env["wsgi.input"].read(int(size)), azure=False, diagnostic_id=diagnostic_id)
-        return dispatch(path[5:], env["wsgi.input"].read(int(size)), local_id=local_id)
+        return dispatch(path[5:], env["wsgi.input"].read(int(size)), local_id=local_id,
+                        has_query=bool(env.get("QUERY_STRING")))
 
     def serve(env, start_response):
         status, result = handle(env)

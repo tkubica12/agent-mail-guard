@@ -189,6 +189,10 @@ def _request_id(args):
 def approval_test(operation, args, caller, local_id, collection):
     kind = "approval_test"
     expected = {"mode": "TEST"}
+    if operation == "approval_test_status" and collection.diagnostic:
+        approvals, _ = _requester(caller, local_id, collection)
+        approvals.diagnose()
+        return dict(status="reachable"), None
     key = _request_id(args) if operation == "approval_test_status" else None
     approvals, principal = _requester(caller, local_id, collection)
     if operation == "prepare_approval_test":
