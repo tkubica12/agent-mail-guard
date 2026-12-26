@@ -10,17 +10,20 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from werkzeug.serving import make_ssl_devcert
 
+from approval_kit import Busy, SlowDown, Unavailable
+from approval_kit.client import REQUESTS
 from guard import poll
-from guard.quota import configured_quota
-from test_exceptions import Kit, http_reply, post, settings
+from guard.approval import Collection, NotConfigured, client
+from test_exceptions import http_reply, settings
 
-REJECTION = b'{"error":"request_rejected"}'
+TASK = b'{"task":{"status":"pending"}}'
 JSON = b"Content-Type: application/json\r\n"
 
 
@@ -40,13 +43,13 @@ class Peer(BaseHTTPRequestHandler):
                 self.wfile.write(b"HTTP/1.1 ")
             self.server.stop.wait(6)
             return
-        self.send_response_only(403)
+        self.send_response_only(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(REJECTION)))
+        self.send_header("Content-Length", str(len(TASK)))
         self.end_headers()
         if action == "trickle":
             self.close_connection = True
-            for byte in REJECTION:
+            for byte in TASK:
                 if self.server.stop.wait(0.2):
                     break
                 try:
@@ -54,7 +57,7 @@ class Peer(BaseHTTPRequestHandler):
                 except ConnectionError:
                     break
             return
-        self.wfile.write(REJECTION)
+        self.wfile.write(TASK)
         if action == "stale":
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_WR)
@@ -65,10 +68,8 @@ class Polling(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.env = self.enterContext(patch.dict(os.environ, settings(self.tmp), clear=True))
-        self.env.update(MAIL_APPROVAL_TEST="true")
+        self.path = REQUESTS + "/" + secrets.token_urlsafe(24)
         self.token = Path(self.env["MAIL_APPROVAL_API_TOKEN_FILE"])
-        provider = self.enterContext(patch("guard.http.configured", side_effect=AssertionError("No mail")))
-        self.addCleanup(provider.assert_not_called)
 
     def serve(self, *actions, context=None):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
@@ -86,68 +87,58 @@ class Polling(unittest.TestCase):
         self.env["MAIL_APPROVAL_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
         return server
 
-    def check(self, expected=200):
-        with self.assertLogs("guard.approval") as logs:
-            code, result = post("approval_test_status", diagnostic=True)
-        self.assertEqual(code, expected)
-        if code == 200:
-            self.assertEqual(result, {"status": "reachable"})
-        else:
-            self.assertEqual(set(result), {"error"})
-        record, = logs.records
-        event = json.loads(record.getMessage())
-        self.assertIs(event["diagnostic"], True)
-        self.assertNotIn(self.token.read_text("ascii"), record.getMessage())
-        return event
+    def get(self, error=None):
+        collection = Collection()
+        collection.deadline = time.time() + 300
+        with self.assertRaises(error) if error else nullcontext():
+            api = client(azure=False, collection=collection)
+            self.assertEqual(api._call(self.path), json.loads(TASK))
+        return collection
+
+    def check_reuse(self, expected):
+        (_, _, _, reused), = self.get().attempts
+        self.assertIs(reused, expected)
 
     def test_reuse_is_exclusive_to_one_origin_and_bearer(self):
         first = self.serve()
         old = self.token.read_text("ascii")
-        self.assertFalse(self.check()["reused"])
-        self.assertTrue(self.check()["reused"])
+        self.check_reuse(False)
+        self.check_reuse(True)
         new = secrets.token_urlsafe()
         self.token.write_text(new, encoding="ascii")
-        self.assertFalse(self.check()["reused"])
+        self.check_reuse(False)
         self.assertEqual(first.seen[0][1], first.seen[1][1])
         self.assertNotEqual(first.seen[1][1], first.seen[2][1])
         self.assertEqual([r[2] for r in first.seen], ["Bearer " + value for value in (old, old, new)])
         second = self.serve()
-        self.assertFalse(self.check()["reused"])
+        self.check_reuse(False)
         self.assertEqual((len(first.seen), len(second.seen)), (3, 1))
 
-    def test_stale_keepalive_and_timeout_recover_on_one_fresh_connection_without_double_charge(self):
+    def test_stale_keepalive_and_timeout_recover_on_one_fresh_connection(self):
         server = self.serve("stale", "ok", "stall", "ok")
-        self.env.update(MAIL_QUOTA_DB=str(Path(self.tmp) / "quota"), MAIL_DAILY_OPERATIONS="3",
-                        MAIL_DAILY_BYTES="69")
-        self.check()
+        self.get()
         self.assertTrue(server.closed.wait(2))
         for failure in ("disconnect", "timeout"):
-            event = self.check()
-            self.assertEqual((event["attempts"], event["first_outcome"], event["retry_outcome"]), (2, failure, "ok"))
-            self.assertTrue(event["reused"] and event["recovered"])
-            self.assertIn(event["first_phase"], ("send", "headers"))
-            self.assertEqual((event["retry_phase"], event["kit_http_status"]), ("done", 403))
+            first, retry = self.get().attempts
+            self.assertIn(first[0], ("send", "headers"))
+            self.assertEqual((first[1], first[3]), (failure, True))
+            self.assertEqual((retry[0], retry[1], retry[3]), ("done", "ok", False))
         self.assertEqual(len(server.seen), 4)
-        self.assertEqual(server.seen[2][0], server.seen[3][0])
+        self.assertTrue(all(path == self.path for path, _, _ in server.seen))
         self.assertNotEqual(server.seen[2][1], server.seen[3][1])
-        quota = configured_quota(None)
-        self.assertEqual(quota.store.read(quota.key), dict(operations=3, messages=0, bytes=69))
 
     def test_two_real_timeouts_and_a_trickling_body_are_bounded_and_never_reused(self):
         server = self.serve("stall", "stall", "trickle")
         start = time.monotonic()
-        event = self.check(404)
-        self.assertLess(time.monotonic() - start, 4.8)
-        self.assertGreaterEqual(event["poll_ms"], 3000)
-        self.assertEqual((event["attempts"], event["first_phase"], event["retry_phase"]), (2, "headers", "headers"))
-        self.assertEqual((event["first_outcome"], event["retry_outcome"]), ("timeout", "timeout"))
-        self.assertFalse(event["recovered"])
+        attempts = self.get(Unavailable).attempts
+        self.assertTrue(3.0 <= time.monotonic() - start < 4.8)
+        self.assertEqual([attempt[:2] for attempt in attempts], [("headers", "timeout")] * 2)
         self.assertEqual(server.seen[0][0], server.seen[1][0])
         start = time.monotonic()
-        event = self.check(404)
+        attempt, = self.get(Unavailable).attempts
         self.assertLess(time.monotonic() - start, 2.5)
-        self.assertEqual((event["attempts"], event["first_phase"], event["first_outcome"]), (1, "body", "timeout"))
-        self.assertFalse(self.check()["reused"])
+        self.assertEqual(attempt[:2], ("body", "timeout"))
+        self.check_reuse(False)
         self.assertEqual(len({r[1] for r in server.seen}), 4)
 
     def test_worker_after_tls_timeout_can_reuse_the_recovery_connection(self):
@@ -167,42 +158,38 @@ class Polling(unittest.TestCase):
             workers = iter((first, second, first, second))
             with patch("socket.create_connection", loopback), \
                     patch.object(poll._workers, "submit", side_effect=lambda *a: next(workers).submit(*a)):
-                recovered = self.check()
-                self.assertEqual((recovered["first_outcome"], recovered["recovered"]), ("timeout", True))
-                following = self.check()
-                self.assertEqual((following["attempts"], following["reused"]), (1, True))
+                first_try, recovery = self.get().attempts
+                self.assertEqual((first_try[1], recovery[1]), ("timeout", "ok"))
+                self.check_reuse(True)
         self.assertEqual(len(server.seen), 3)
         self.assertNotEqual(server.seen[0][1], server.seen[1][1])
         self.assertEqual(server.seen[1][1], server.seen[2][1])
 
-    def test_only_the_exact_authenticated_rejection_counts(self):
-        kit = Kit(self, self.tmp)
-        chunked = b"%x\r\n" % len(REJECTION) + REJECTION + b"\r\n0\r\n\r\n"
-        kit.fetch.side_effect = [http_reply(403, chunked, JSON + b"Transfer-Encoding: chunked\r\n")]
-        self.assertEqual(self.check()["kit_http_status"], 403)
-        for code in (200, 301, 302, 307, 308, 401, 404, 409, 429, 500, 503):
+    def test_http_errors_redirects_and_invalid_json_responses_never_retry(self):
+        conn = self.enterContext(patch("guard.poll._connection")).return_value
+        self.addCleanup(poll.close_idle)
+        chunked = b"%x\r\n" % len(TASK) + TASK + b"\r\n0\r\n\r\n"
+        conn.getresponse.return_value = http_reply(200, chunked, JSON + b"Transfer-Encoding: chunked\r\n")
+        self.assertEqual(self.get().kit_http_status, 200)
+        redirect = JSON + b"Location: https://other.example.org\r\n"
+        for code in (301, 302, 303, 307, 308, 401, 403, 404, 409, 429, 500, 503):
             with self.subTest(code=code):
-                kit.fetch.side_effect = [http_reply(code, REJECTION, JSON + b"Location: https://other.example.org\r\n")]
-                event = self.check(code if code in (409, 429) else 404)
-                self.assertEqual((event["attempts"], event["kit_http_status"], event["first_outcome"]),
-                                 (1, code, "http_error"))
+                conn.getresponse.return_value = http_reply(code, TASK, redirect)
+                result = self.get({409: Busy, 429: SlowDown}.get(code, Unavailable))
+                attempt, = result.attempts
+                self.assertEqual((result.kit_http_status, attempt[1]), (code, "http_error"))
+        length = b"Content-Length: %d\r\n" % len(TASK)
         for body, headers in (
-            (REJECTION, b"Content-Type: text/html\r\n"), (REJECTION, JSON * 2), (b"Forbidden", JSON),
-            (b'{"error":"other"}', JSON), (b'{"error":"request_rejected","extra":1}', JSON),
-            (b'{"error":"other","error":"request_rejected"}', JSON), (b'{"error":NaN}', JSON),
-            (b"[" + REJECTION + b"]", JSON), (REJECTION + b"\xff", JSON), (REJECTION.ljust(65537), JSON),
-            (REJECTION, JSON + b"Content-Encoding: gzip\r\n"), (REJECTION, JSON + b"Content-Length: 80\r\n"),
-            (REJECTION, JSON + b"Content-Length: 28\r\n" * 2),
-            (REJECTION, JSON + b"Transfer-Encoding: chunked\r\nContent-Length: 28\r\n"),
+            (TASK, b"Content-Type: text/html\r\n"), (TASK, JSON * 2), (b"Forbidden", JSON),
+            (b'{"task":{"status":"denied","status":"pending"}}', JSON), (b'{"value":NaN}', JSON),
+            (b"[" + TASK + b"]", JSON), (TASK + b"\xff", JSON), (TASK.ljust(65537), JSON),
+            (TASK, JSON + b"Content-Encoding: gzip\r\n"), (TASK, JSON + b"Content-Length: 80\r\n"),
+            (TASK, JSON + length * 2), (TASK, JSON + b"Transfer-Encoding: chunked\r\n" + length),
         ):
             with self.subTest(size=len(body), headers=headers):
-                kit.fetch.side_effect = [http_reply(403, body, headers)]
-                event = self.check(404)
-                self.assertEqual((event["attempts"], event["first_outcome"]), (1, "rejected"))
-        self.env.update(MAIL_DAILY_BYTES="22", MAIL_QUOTA_DB=str(Path(self.tmp) / "quota"))
-        kit.fetch.side_effect = [TimeoutError(), http_reply(403, REJECTION)]
-        event = self.check(429)
-        self.assertEqual((event["stage"], event["retry_outcome"], event["recovered"]), ("quota", "ok", False))
+                conn.getresponse.return_value = http_reply(200, body, headers)
+                attempt, = self.get(Unavailable).attempts
+                self.assertEqual(attempt[1], "rejected")
 
     def test_late_connection_never_sends_or_returns_to_pool(self):
         slow = Mock()
@@ -211,19 +198,21 @@ class Polling(unittest.TestCase):
         slow.close.side_effect = closed.set
         with patch("guard.poll._connection", return_value=slow), patch("guard.poll.BUDGET", 0.15):
             try:
-                event = self.check(404)
-                self.assertEqual((event["first_phase"], event["attempts"]), ("connect", 1))
+                attempt, = self.get(Unavailable).attempts
+                self.assertEqual(attempt[:2], ("connect", "timeout"))
             finally:
                 gate.set()
         self.assertTrue(closed.wait(2))
         slow.request.assert_not_called()
         self.serve()
-        self.assertFalse(self.check()["reused"])
+        self.check_reuse(False)
 
-    def test_bad_service_url_fails_before_connecting(self):
+    def test_missing_reservation_or_bad_service_url_fails_before_connecting(self):
         with patch("guard.poll._connection") as connect:
+            api = client(azure=False, collection=Collection())
+            self.assertRaises(Unavailable, api._call, self.path)
             for base in ("http://owner.example.org", "https://owner.example.org/", "https://user@owner.example.org",
                          "https://owner.example.org?query", "https://owner.example.org:444"):
                 self.env["MAIL_APPROVAL_BASE_URL"] = base
-                self.assertEqual(self.check(503)["attempts"], 0)
+                self.assertFalse(self.get(NotConfigured).attempts)
             connect.assert_not_called()

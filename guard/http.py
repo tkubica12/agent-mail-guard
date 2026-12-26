@@ -7,7 +7,6 @@ import time
 from contextlib import nullcontext
 
 from approval_kit import Busy, SlowDown, Unavailable
-from approval_kit.proof import loads as strict_object
 
 from . import documents, exceptions
 from .approval import Collection, NotConfigured
@@ -17,11 +16,8 @@ from .service import Policy, configured
 
 MAX_REQUEST = 16 * 1024
 HISTORY = ("prepare_exception", "exception_status")
-APPROVAL_TEST = ("prepare_approval_test", "approval_test_status")
 ROUTES = {
     "policy": set(),
-    "prepare_approval_test": set(),
-    "approval_test_status": {"request_id", "diagnostic"},
     "prepare_exception": {"start_date", "end_date", "subject", "max_results"},
     "exception_status": {"request_id"},
     "prepare_attachment": {"message_id", "attachment_id"},
@@ -35,35 +31,27 @@ ROUTES = {
 }
 
 
-def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None,
-             has_query: bool = False) -> tuple[int, dict]:
-    if (operation not in ROUTES or (operation in HISTORY and not exceptions.enabled())
-            or (operation in APPROVAL_TEST and os.getenv("MAIL_APPROVAL_TEST") != "true")):
+def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
+    if operation not in ROUTES or (operation in HISTORY and not exceptions.enabled()):
         return 404, {"error": "Unknown operation."}
-    collection = Collection() if operation in ("approval_test_status", "exception_status", "attachment_status") else None
-    code, result = _dispatch(operation, raw, caller, local_id, collection, has_query)
+    collection = Collection() if operation in ("exception_status", "attachment_status") else None
+    code, result = _dispatch(operation, raw, caller, local_id, collection)
     if (collection and (caller or local_id)
             and (operation != "attachment_status" or os.getenv("MAIL_ATTACHMENT_ORIGINALS") == "true")):
         collection.log(code, result.get("status"))
     return code, result
 
 
-def _dispatch(operation, raw, caller, local_id, collection, has_query):
+def _dispatch(operation, raw, caller, local_id, collection):
     historical = operation in HISTORY
     original = operation in ("prepare_attachment", "attachment_status")
-    approval_test = operation in APPROVAL_TEST
     batch = operation == "attachment_previews"
     if len(raw) > MAX_REQUEST:
         return 413, {"error": "Request too large."}
     try:
-        text = raw.decode("utf-8")
-        args = strict_object(text) if approval_test else json.loads(text)
+        args = json.loads(raw.decode("utf-8"))
         if not isinstance(args, dict) or args.keys() - ROUTES[operation]:
             raise ValueError()
-        if operation == "approval_test_status" and "diagnostic" in args:
-            if has_query or len(args) != 1 or args["diagnostic"] is not True:
-                raise ValueError()
-            collection.diagnostic = True
         if operation in ("read", "attachments", "attachment_preview", "prepare_attachment") and "message_id" not in args:
             raise ValueError()
         if operation in ("prepare_attachment", "attachment_preview") and "attachment_id" not in args:
@@ -71,7 +59,7 @@ def _dispatch(operation, raw, caller, local_id, collection, has_query):
         if batch and (not {"message_id", "attachment_ids"} <= args.keys() or
                       "max_chars" in args and type(args["max_chars"]) is not int):
             raise ValueError()
-    except (ValueError, RecursionError, Unavailable):
+    except (ValueError, RecursionError):
         return 400, {"error": "Invalid JSON request."}
     if operation == "policy":
         try:
@@ -108,13 +96,11 @@ def _dispatch(operation, raw, caller, local_id, collection, has_query):
         return 503, {"error": "Quota unavailable."}
     expires = None
     try:
-        if approval_test:
-            result, expires = exceptions.approval_test(operation, args, caller, local_id, collection)
-        elif historical or original:
-            result, expires = exceptions.handle(configured(), operation, args, caller, local_id, collection)
+        if not batch:
+            service = configured()
+        if historical or original:
+            result, expires = exceptions.handle(service, operation, args, caller, local_id, collection)
         else:
-            if not batch:
-                service = configured()
             if exceptions.enabled():
                 exceptions.check_limits(service.policy, operation, args)
             result = getattr(service, operation)(**args)
@@ -149,7 +135,7 @@ def _dispatch(operation, raw, caller, local_id, collection, has_query):
     if quota:
         try:
             status_only = operation == "attachment_status" and "attachment" not in result
-            messages = 0 if batch or historical or approval_test or status_only else 1
+            messages = 0 if batch or historical or status_only else 1
             with collection.measure("quota") if collection else nullcontext():
                 quota.charge(messages=result.get("count", messages), bytes=len(json.dumps(result).encode()))
         except Exceeded:

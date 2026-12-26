@@ -524,8 +524,9 @@ The server chooses the mailbox and policy.
 | `/api/attachment_status` | `request_id` | Status or one approved original for an isolated client |
 | `/api/prepare_exception` | `start_date`, `end_date`, `subject`, `max_results=1` | [Historical request](#historical-access) code and polling ID, not permission |
 | `/api/exception_status` | `request_id` | Request status or one-time result |
-| `/api/prepare_approval_test` | `{}` only | [No-mail test](docs/approval.md#test-approval-without-mail): `pending`, `request_id`, `user_code`, `verification_uri`, `expires_at`, `interval` |
-| `/api/approval_test_status` | `request_id` only (32 base64url characters) **or** exactly `{"diagnostic":true}` without a query string | Status only, or once `{"status":"completed","verified":true}`. The [phone-free check](docs/approval.md#check-connectivity-without-a-phone) can return only `{"status":"reachable"}` on success. |
+
+Only the [owner site](#owner-site-setup) can call `POST /api/owner_enrollment`.
+Its credentials cannot call the mail routes above.
 
 Example search: `{"query":"from:library@example.org newer_than:30d","max_results":5}`.
 Reuse `next_page_token` as `page_token` with the same query. Pass `id` unchanged
@@ -623,10 +624,8 @@ one message per requested ID** together before provider access, even for
 unavailable or withheld items. The final serialized JSON bytes are charged
 once before releasing any result. File preparation and collection each count as
 a message; status-only polls do not. Historical requests and polls charge operations
-and bytes but only returned rows count as messages. Approval tests charge operations
-and bytes, never messages. A diagnostic costs one operation and 23 response
-bytes on success. One internal GET retry does not charge again. Separate
-client requests can cost again.
+and bytes but only returned rows count as messages. An internal retry of a
+Kit status GET does not incur another charge. Separate client requests do.
 A limit blocks the entire result (`429`); storage failure prevents release
 (`503`). A lost response does not refund charges. Quotas limit release, not
 provider or detector work.
@@ -814,8 +813,8 @@ to run it separately with its own storage and Google OAuth client. Its SDK
 is identical to the [pinned build input](#build-inputs). Prefer v0.2.1
 for read-only status lookups and polling diagnostics. The v0.2.0 service
 also supports notifications; v0.1.0 works with manual codes, without
-diagnostic IDs. Keep `MAIL_APPROVAL_TEST`,
-`MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS` off during setup.
+diagnostic IDs. Keep `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS`
+off during setup.
 Use a distinct app per guard and one fixed owner per mailbox. Configure
 these values on the guard to match the Kit registry:
 
@@ -831,9 +830,9 @@ Use stable aliases of 1–80 ASCII letters, digits, dots, underscores or hyphens
 starting with a letter or digit. Never repoint a mailbox alias. Use
 [operations.json](deploy/operations.json) as the resource's `operations`
 object, keeping the entries you allow. Use `{}` for enrollment only.
-Its bilingual titles, labels and
-field types define the review. `history`, `attachment` and `approval_test` each use their
-own name as purpose. Callers cannot set these bindings.
+Its bilingual titles, labels and field types define the review. Each operation
+uses its own name as purpose: `history` or `attachment`. Callers cannot set
+these bindings.
 
 **Azure Functions**
 
@@ -885,15 +884,6 @@ code, age cap or call from the guard to the Kit API is required. If the
 site reports an error, check [enrollment diagnostics](docs/approval.md#enrollment-diagnostics)
 before assuming that the guard did not save the key.
 
-**Optional [no-mail test](docs/approval.md#test-approval-without-mail).**
-With the Kit API configured, temporarily set `approvalTest=true`
-(`MAIL_APPROVAL_TEST=true`). The full test requires a pinned owner key and
-uses the same client authentication, [decision verification](#decision-verification)
-and limits as mail approvals, but requires neither mail feature. To check
-only the authenticated path to Kit v0.2.1 without a phone or a key lookup,
-use the [diagnostic body](docs/approval.md#check-connectivity-without-a-phone)
-instead of preparing a test. Neither mode appears in `/api/policy` or MCP.
-
 **Enable separately.** For history set `historicalAccess=true`
 (`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays`. `exceptionMaxDays`
 (`MAIL_EXCEPTION_MAX_DAYS`) defaults to 31 (1–366); `exceptionMaxResults`
@@ -918,10 +908,10 @@ PYTHONPATH="$KIT_DIR" python -m unittest discover -s tests -v
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
-For the notification test, use a Kit v0.2.1 or v0.2.0 checkout containing the pinned
-SDK commit and its local requirements. The test replaces the push transport;
-on v0.1.0 it is skipped. Use v0.2.1 for the phone-free check against the
-read-only Kit API. Polling fault tests use only synthetic local peers.
+Use Kit v0.2.1 to exercise read-only status lookups and Web Push for a
+historical request. The suite mocks notification delivery and checks code
+comparison and passkey verification. It skips the read-only check on v0.2.0
+and both cases on v0.1.0. Polling fault tests use only local peers.
 For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
 to the dedicated absolute [reader dependency directory](#converter-host)
 and run the suite as an unprivileged user. It exercises all five formats

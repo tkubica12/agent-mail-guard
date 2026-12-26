@@ -96,7 +96,7 @@ class _Get:
         # Never put a late response back in the pool, even after a DNS stall.
         future.add_done_callback(lambda _: _close(self.connection))
 
-    def exchange(self, key, path, token, diagnostic, fresh):
+    def exchange(self, key, path, token, fresh):
         self.phase = "connect"
         _left(self.end)
         if not fresh and (idle := _swap(None)):
@@ -111,14 +111,14 @@ class _Get:
             self.connection.connect()
         self.sock = self.connection.sock
         self.phase = "send"
-        if self.expires is not None and time.time() >= self.expires:
+        if time.time() >= self.expires:
             raise TimeoutError()
         self.sock.settimeout(_left(self.end))
         self.connection.request("GET", path, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
         self.phase = "headers"
         self.sock.settimeout(_left(self.end))
         with self.connection.getresponse() as response:
-            if response.status != (403 if diagnostic else 200):
+            if response.status != 200:
                 raise HTTPError("", response.status, "", {}, None)
             self.phase = "body"
             headers = response.headers
@@ -134,10 +134,7 @@ class _Get:
             raw = response.read(MAX_BODY + 1)
             require(len(raw) <= MAX_BODY and response.length in (None, 0))
             self.phase = "json"
-            reply = loads(raw.decode("utf-8"))
-            if diagnostic:
-                require(reply == {"error": "request_rejected"})
-            return reply
+            return loads(raw.decode("utf-8"))
 
 
 def read(base, path, token, end, collection):
@@ -147,13 +144,12 @@ def read(base, path, token, end, collection):
     key = (base, hashlib.sha256(token.encode("ascii")).digest())
     for retry in (False, True):
         start = time.monotonic()
-        if start >= end or collection.deadline is not None and time.time() >= collection.deadline:
+        if start >= end or time.time() >= collection.deadline:
             raise TimeoutError()
         attempt = _Get(min(end, start + ATTEMPT), collection.deadline)
         outcome = "rejected"
         try:
-            result = before(attempt.end, attempt.exchange, key, path, token, collection.diagnostic, retry,
-                            abandon=attempt.abandon)
+            result = before(attempt.end, attempt.exchange, key, path, token, retry, abandon=attempt.abandon)
         except (TimeoutError, RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
             outcome = "timeout" if isinstance(exc, TimeoutError) else "disconnect"
             if retry or attempt.phase not in ("connect", "send", "headers"):

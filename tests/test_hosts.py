@@ -88,10 +88,8 @@ class Hosts(unittest.TestCase):
             self.assertEqual(function_app.search(request("other")).status_code, 403)
             self.assertEqual(function_app.search(request(provider="other")).status_code, 403)
             self.configure.assert_not_called()
-            for route in (function_app.prepare_exception, function_app.exception_status, function_app.policy,
-                          function_app.prepare_approval_test, function_app.approval_test_status,
-                          function_app.attachment_preview, function_app.attachment_previews,
-                          function_app.prepare_attachment, function_app.attachment_status):
+            for name in ROUTES:
+                route = getattr(function_app, name)
                 self.assertEqual(route(request("other")).status_code, 403)
                 self.assertEqual(route(request(provider="google")).status_code, 403)
             for route, body in [(function_app.policy, b"{}"), (function_app.search, b"{}"), (function_app.sync, b"{}"), (function_app.read, b'{"message_id":"abc"}'),
@@ -122,49 +120,16 @@ class Hosts(unittest.TestCase):
         self.assertEqual(status, [401, 401, 200, 405, 404])
         self.configure.assert_called_once()
 
-    def test_diagnostic_requires_enabled_authenticated_post_without_query_or_other_fields(self):
-        raw = b'{"diagnostic":true}'
-        route = "approval_test_status"
-        path = "/api/" + route
-
-        def azure(who="agent", query="", method="POST", params=None):
-            req = func.HttpRequest(method=method, url="https://guard.example.org" + path + query, params=params,
-                                   body=raw, headers={"x-ms-client-principal-id": who, "x-ms-client-principal-idp": "aad"})
-            return function_app.approval_test_status(req).status_code
-
-        with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
-                                         MAIL_APPROVAL_SITE_OBJECT_ID="site"), clear=True), \
-                patch("guard.exceptions.client") as api, self.assertNoLogs("guard.approval"):
-            self.assertEqual(azure(), 404)
-            os.environ["MAIL_APPROVAL_TEST"] = "true"
-            for who in ("", "other", "site"):
-                self.assertEqual(azure(who), 403)
-            self.assertEqual(azure(method="GET"), 405)
-            self.assertEqual(dispatch(route, raw)[0], 404)
-            api.assert_not_called()
-        with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
-                                         MAIL_APPROVAL_TEST="true"), clear=True), patch("guard.exceptions.client") as api:
-            self.assertEqual(azure(query="?id=ignored"), 400)
-            self.assertEqual(azure(params={"id": "ignored"}), 400)
-            token = secrets.token_urlsafe()
-            app = local_server.application(token.encode())
-            status = []
-            for auth in ("", "Bearer " + token):
-                env = dict(REQUEST_METHOD="POST", PATH_INFO=path, CONTENT_TYPE="application/json",
-                           HTTP_AUTHORIZATION=auth, HTTP_X_MS_CLIENT_PRINCIPAL_ID="agent",
-                           QUERY_STRING="extra=1", CONTENT_LENGTH=str(len(raw)))
-                env["wsgi.input"] = io.BytesIO(raw)
-                app(env, lambda code, _: status.append(int(code[:3])))
-            self.assertEqual(status, [401, 400])
-            for value in [1, "true", False, None, {}, []]:
-                self.assertEqual(dispatch(route, json.dumps({"diagnostic": value}).encode(), caller="agent")[0], 400)
-            for body in [b'{"diagnostic":true,"diagnostic":true}', b'{"diagnostic":true,"id":null}',
-                         json.dumps(dict(diagnostic=True, request_id="x"*32)).encode()]:
-                self.assertEqual(dispatch(route, body, caller="agent")[0], 400)
-            for other in ("prepare_approval_test", "attachment_status", "prepare_attachment"):
-                self.assertEqual(dispatch(other, raw, caller="agent")[0], 400)
-            api.assert_not_called()
-        self.configure.assert_not_called()
+    def test_functions_expose_only_the_local_mail_routes_and_separate_enrollment_as_post(self):
+        mail = {"policy", "search", "sync", "read", "attachments", "attachment_preview", "attachment_previews",
+                "prepare_attachment", "attachment_status", "prepare_exception", "exception_status"}
+        self.assertEqual(set(ROUTES), mail)
+        triggers = [binding for function in function_app.app.get_functions()
+                    for binding in json.loads(function.get_function_json())["bindings"]
+                    if binding["type"] == "httpTrigger"]
+        self.assertCountEqual([t["route"] for t in triggers], mail | {"owner_enrollment"})
+        for trigger in triggers:
+            self.assertEqual(trigger["methods"], ["POST"])
 
     def test_site_and_agent_are_disjoint_on_every_route(self):
         correlation = secrets.token_hex(16)

@@ -23,11 +23,8 @@ def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
     elif enrollment:
         status, result = enrollment_response(req.get_body(), azure=True,
                                              diagnostic_id=req.headers.get("X-Approval-Diagnostic-Id"))
-    elif operation == "approval_test_status" and req.method != "POST":
-        status, result = 405, {"error": "Use POST."}
     else:
-        status, result = dispatch(operation, req.get_body(), caller=caller,
-                                  has_query=bool(req.params or req.url.partition("?")[2]))
+        status, result = dispatch(operation, req.get_body(), caller=caller)
     return func.HttpResponse(json.dumps(result), status_code=status, mimetype="application/json",
                              headers={"Cache-Control": "no-store"})
 
@@ -35,16 +32,6 @@ def _run(req: func.HttpRequest, operation: str) -> func.HttpResponse:
 @app.route(route="owner_enrollment", methods=["POST"])
 def owner_enrollment(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "owner_enrollment")
-
-
-@app.route(route="prepare_approval_test", methods=["POST"])
-def prepare_approval_test(req: func.HttpRequest) -> func.HttpResponse:
-    return _run(req, "prepare_approval_test")
-
-
-@app.route(route="approval_test_status", methods=["POST"])
-def approval_test_status(req: func.HttpRequest) -> func.HttpResponse:
-    return _run(req, "approval_test_status")
 
 
 @app.route(route="search", methods=["POST"])

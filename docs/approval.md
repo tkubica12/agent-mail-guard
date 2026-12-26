@@ -20,60 +20,9 @@ the registration and atomically saves the first key. The site cannot replace it.
 **Registration grants no access.** A screen asking for a request code means
 the Kit is ready for a review, not that a request exists.
 
-## Check connectivity without a phone
-
-With Guard v0.8.0 and [Kit v0.2.1](https://github.com/tkubica12/agent-approval-kit/releases/tag/v0.2.1),
-temporarily enable `MAIL_APPROVAL_TEST=true` (`approvalTest` in Bicep).
-As the usual authenticated guard client, **do not prepare a request**. Send:
-
-```http
-POST /api/approval_test_status
-Content-Type: application/json
-
-{"diagnostic":true}
-```
-
-Use no query string, ID or extra field. The guard generates a fresh random
-task ID and uses the same authenticated GET as a real poll. Only HTTP `403`
-with exactly `{"error":"request_rejected"}` from the Kit gives guard HTTP
-`200` with `{"status":"reachable"}`. A generic denial, `401`, `404`, `200`
-from the Kit, invalid response or exhausted timeout is **not** success.
-Kit v0.2.1 authenticates before this lookup and reads without writing.
-
-This checks connectivity and service authentication, **not** enrollment,
-phone delivery, approval or mail access. It sends no notification and does
-not create, advance or consume a request, even during a real wait. Normal
-daily quotas apply (one operation, 23 bytes on success, zero messages).
-It does not use the three-request budget. For comparable measurements,
-space calls like normal polls and stop on `429`. Switch the test off when done.
-
-## Test approval without mail
-
-After [enrollment](../REFERENCE.md#owner-site-setup), an administrator can
-temporarily enable `MAIL_APPROVAL_TEST=true` (`approvalTest` in Bicep) and
-add the `approval_test` entry from [operations.json](../deploy/operations.json)
-to the existing Kit mailbox. It can be the only operation. The guard fixes
-both action and purpose to `approval_test` and the parameters to `{"mode":"TEST"}`.
-Neither endpoint initializes a mail provider, changes mail access or adds an MCP tool.
-
-1. As the usual authenticated guard client, `POST /api/prepare_approval_test`
-   with exactly `{}`. Show the returned `user_code` and keep `request_id`.
-   This explicit step can send a real Kit notification to a paired device.
-2. Open the notification, sign in if needed and compare the eight characters
-   **without typing them**. If no alert arrives, enter the same code at the
-   bookmarked Kit site instead. Check the caller, mailbox, test-only title
-   and `TEST` value. Deny any mismatch. Approval requires a fresh passkey check.
-3. As the same client, `POST /api/approval_test_status` with only
-   `{"request_id":"<returned ID>"}`. While `pending`, wait at least five
-   seconds between polls. The guard verifies the signature with its pinned
-   key and consumes the request before returning `{"status":"completed","verified":true}`.
-   Poll the same ID once more to confirm `{"status":"consumed"}`. A denial
-   or expiry returns only `denied` or `expired` as the status.
-
-The test shares the five-minute deadline, one active slot and three new
-requests per 15 minutes with mail approvals. **Do not prepare again to check
-the result**: after collection this starts a new request. Switch the test
-off when finished. Both routes default to `404` for authenticated callers.
+The administrator can enable [one historical search](../REFERENCE.md#historical-access)
+and [one original file](#one-original-file) independently. Neither starts
+automatically when the agent hits a policy limit.
 
 ## Diagnosing a wait
 
@@ -97,23 +46,23 @@ for the entire operation: storage, final charging, re-evaluation and any
 authorized mail work have their own timeouts. No automatic retry of claim,
 preparation, POST, verification, consumption or mail work.
 
-For `approval_test_status`, `exception_status` and `attachment_status`, the
-guard emits one `approval.status` warning per authenticated dispatch with
-the feature switch on. For example, a recovered first GET timeout:
+For `exception_status` and `attachment_status`, the guard emits one
+`approval.status` warning per authenticated dispatch with the corresponding
+feature switch on. For example, a recovered first GET timeout:
 
 ```json
-{"event":"approval.status","component":"guard","stage":"total","outcome":"pending","http_status":200,"kit_http_status":200,"diagnostic":false,"attempts":2,"reused":true,"first_phase":"headers","first_outcome":"timeout","first_ms":1750,"retry_phase":"done","retry_outcome":"ok","retry_ms":128,"recovered":true,"duration_ms":1935,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":1878,"reevaluate_ms":null}
+{"event":"approval.status","component":"guard","stage":"total","outcome":"pending","http_status":200,"kit_http_status":200,"attempts":2,"reused":true,"first_phase":"headers","first_outcome":"timeout","first_ms":1750,"retry_phase":"done","retry_outcome":"ok","retry_ms":128,"recovered":true,"duration_ms":1935,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":1878,"reevaluate_ms":null}
 ```
 
 `http_status` is the guard's response. `kit_http_status` describes the
-last exchange: a returned JSON object (`200`, or `403` for a successful
-diagnostic), an observed allowlisted HTTP error or `null` if unknown.
+last exchange: a returned JSON object (`200`), an observed allowlisted
+HTTP error or `null` if unknown.
 It is not proof of consent. For example, an upstream `404` gives
 `poll` / `http_error` with `kit_http_status:404`. The same public error can
 come from a caller mismatch at `reserve`, with no Kit call.
 
-`diagnostic` distinguishes the phone-free check. `attempts` is 0, 1 or 2;
-`reused` describes the first GET. `first_` and `retry_` fields record each
+`attempts` is 0, 1 or 2; `reused` describes the first GET.
+`first_` and `retry_` fields record each
 attempt's milliseconds, final phase (`queue`, `connect`, `send`, `headers`,
 `body`, `json`, `done`) and outcome (`ok`, `timeout`, `disconnect`, `tls`,
 `transport`, `http_error`, `rejected`). Unused fields are `null`. `ok` at
@@ -126,7 +75,7 @@ successful second GET and a valid result returned by the guard.
 | `reserve`, `anchor`, `consume` | Caller and scope, durable poll reservation, pinned key or atomic single-use write. |
 | `identity`, `poll`, `reevaluate` | Managed identity for the Kit, task GET or fresh evaluation POST. |
 | `check`, `verify`, `release` | Task binding, decision and signature, or the guard's final scope and result checks. |
-| `total` | Returned `pending`, `completed`, `denied`, `expired`, `consumed` or diagnostic-only `reachable`. |
+| `total` | Returned `pending`, `completed`, `denied`, `expired` or `consumed`. |
 
 Failure outcomes are `invalid`, `limited`, `busy`, `rejected`, `timeout`,
 `transport`, `http_error`, `storage_error` or `error`. A timeout needs a

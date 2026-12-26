@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import asynccontextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
@@ -20,8 +21,6 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from kit import create_app
 from kit.store import State
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 from waitress import create_server
 
 import local_server
@@ -29,7 +28,6 @@ from approval_kit import SlowDown
 from approval_kit.proof import encode, fetch
 from authenticator import GOOGLE, TestKey, sha
 from guard import poll
-from guard.approval import client
 from guard.model import Attachment, Message
 from guard.quota import configured_quota
 from guard.service import Guard, Policy
@@ -60,8 +58,7 @@ class Owner(unittest.TestCase):
         self.env = self.enterContext(patch.dict(os.environ, env, clear=True))
         self.enterContext(google())
         self.provider = fixture()
-        self.configure = self.enterContext(patch("guard.http.configured",
-                                                 side_effect=lambda: Guard(self.provider, Policy.from_env())))
+        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(self.provider, Policy.from_env())))
         token = secrets.token_urlsafe()
         self.path = Path(self.tmp) / "bearer"
         self.path.write_text(token, encoding="ascii")
@@ -83,6 +80,10 @@ class Owner(unittest.TestCase):
 
     def form(self, path, **data):
         return self.browser.post(path, base_url=ORIGIN, headers={"Origin": ORIGIN}, data=dict(data, csrf=self.csrf))
+
+    def call(self, operation, **args):
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.path.read_text("ascii")}
+        return fetch(self.url + "/api/" + operation, data=json.dumps(args).encode(), headers=headers)
 
     def callback(self, start, **claims):
         self.assertEqual(start.status_code, 303)
@@ -149,48 +150,38 @@ class Owner(unittest.TestCase):
         self.assertFalse(self.provider.calls)
 
     @unittest.skipUnless(hasattr(State, "request"), "Read-only polling requires Kit v0.2.1")
-    def test_http_diagnostic_only_reads_and_charges(self):
-        del self.env["MAIL_BACKEND"]
-        self.env.update(MAIL_APPROVAL_TEST="true", MAIL_EXCEPTIONS="false", MAIL_DAILY_OPERATIONS="2",
-                        MAIL_DAILY_BYTES="46", MAIL_DAILY_MESSAGES="1", MAIL_QUOTA_DB=str(Path(self.tmp) / "quota"))
+    def test_http_pending_polls_read_only_on_kit_and_charge_no_messages(self):
         self.start_kit()
+        item = self.call("prepare_exception", **REQUEST)
+        key = dict(request_id=item["request_id"])
+        pending = {"status": "pending"}
+        budget = 2 * len(json.dumps(pending).encode())
+        self.env.update(MAIL_DAILY_OPERATIONS="2", MAIL_DAILY_BYTES=str(budget), MAIL_DAILY_MESSAGES="1",
+                        MAIL_QUOTA_DB=str(Path(self.tmp) / "quota"))
         state = self.browser.application.extensions["approval_state"]
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.path.read_text("ascii")}
-
-        def check():
-            return fetch(self.url + "/api/approval_test_status", data=b'{"diagnostic":true}', headers=headers)
-
         with patch.object(state, "request", wraps=state.request) as lookups, \
                 patch.object(state.store, "update", wraps=state.store.update) as writes, \
+                patch("time.time", return_value=time.time()) as clock, \
                 patch("approval_kit.client.fetch") as sdk_post, self.assertLogs("guard.approval") as logs:
-            self.assertEqual(check(), {"status": "reachable"})
-            self.assertEqual(check(), {"status": "reachable"})
-            self.assertRaises(SlowDown, check)
+            for _ in range(2):
+                self.assertEqual(self.call("exception_status", **key), pending)
+                clock.return_value += item["interval"]
+            self.assertRaises(SlowDown, self.call, "exception_status", **key)
         sdk_post.assert_not_called()
         writes.assert_not_called()
-        self.configure.assert_not_called()
-        self.assertFalse(Path(self.env["MAIL_APPROVAL_TRUST_DB"]).exists())
+        self.assertFalse(self.provider.calls)
         quota = configured_quota(None)
-        self.assertEqual(quota.store.read(quota.key), dict(operations=2, bytes=46, messages=0))
+        self.assertEqual(quota.store.read(quota.key), dict(operations=2, bytes=budget, messages=0))
         events = [json.loads(record.getMessage()) for record in logs.records]
         self.assertEqual([(e["http_status"], e["kit_http_status"], e["outcome"], e["attempts"], e["reused"])
-                          for e in events], [(200, 403, "reachable", 1, False), (200, 403, "reachable", 1, True),
+                          for e in events], [(200, 200, "pending", 1, False), (200, 200, "pending", 1, True),
                                              (429, None, "limited", 0, None)])
-        self.assertTrue(all(e["diagnostic"] and e["store_ms"] is None and not e["recovered"] for e in events))
-        self.assertEqual(lookups.call_count, 2)
-        ids = {c.args[0] for c in lookups.call_args_list}
-        self.assertEqual(len(ids), 2)
-        for key in ids:
-            self.assertRegex(key, r"^[A-Za-z0-9_-]{32}$")
-            self.assertNotIn(key, str(logs.output))
+        self.assertEqual([c.args[0] for c in lookups.call_args_list], [item["request_id"]] * 2)
+        for value in (item["request_id"], item["user_code"], REQUEST["subject"], self.path.read_text("ascii")):
+            self.assertNotIn(value, str(logs.output))
 
     @unittest.skipUnless(find_spec("kit.push"), "Web Push requires Approval Kit v0.2.0")
-    def test_http_approval_test_one_notification_and_no_mail(self):
-        del self.env["MAIL_BACKEND"]
-        self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_APPROVAL_TEST="true")
-        self.configure.side_effect = AssertionError("No mail access")
-        resource, = self.config["apps"]["mail-guard"]["resources"]
-        resource["operations"] = {"approval_test": resource["operations"]["approval_test"]}
+    def test_http_history_one_notification_requires_comparison_and_fresh_user_verification(self):
         send = self.enterContext(patch("kit.push.Push.send", autospec=True, return_value=201))
         signing = ec.generate_private_key(ec.SECP256R1()).private_numbers().private_value
         self.start_kit(KIT_VAPID_PRIVATE_KEY=encode(signing.to_bytes(32, "big")),
@@ -204,43 +195,54 @@ class Owner(unittest.TestCase):
         self.page(self.form("/push/confirm", credential=self.key.response(options(pair)["challenge"])))
         send.assert_not_called()
 
-        def call(operation, **args):
-            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.path.read_text("ascii")}
-            return fetch(self.url + "/api/" + operation, data=json.dumps(args).encode(), headers=headers)
-
-        item = call("prepare_approval_test")
+        item = self.call("prepare_exception", **REQUEST)
         key = dict(request_id=item["request_id"])
-        self.assertEqual(call("approval_test_status", **key), {"status": "pending"})
-        if hasattr(State, "request"):
-            api = client(azure=False)
-            saved = api.trust.store.read(api.key)
-            self.assertEqual(call("approval_test_status", diagnostic=True), {"status": "reachable"})
-            self.assertEqual(api.trust.store.read(api.key), saved)
+        self.assertEqual(self.call("exception_status", **key), {"status": "pending"})
         send.assert_called_once()
         _, target, link, _, _ = send.call_args.args
         self.assertEqual(target, subscription)
-        self.assertNotIn(item["user_code"], link)
-        self.assertNotEqual(link, item["request_id"])
+        for value in (item["user_code"], item["request_id"], REQUEST["subject"]):
+            self.assertNotIn(value, link)
         self.form("/logout")
         start = self.browser.post("/open", base_url=ORIGIN, headers={"Origin": ORIGIN}, data={"link": link})
         page = self.page(self.callback(start))
-        for text in (item["user_code"], "Approval test only", "Mode (no mail access)", "TEST", 'name="match"'):
+        for text in (item["user_code"], "one search and read of older mail", REQUEST["subject"],
+                     REQUEST["start_date"], REQUEST["end_date"], 'name="match"'):
             self.assertIn(text, page.text)
+        self.assertNotIn("Order 42", page.text)
         self.assertEqual(self.form("/open", link=link).status_code, 403)
         clock = self.enterContext(patch("time.time", return_value=time.time() + item["interval"]))
-        self.assertEqual(call("approval_test_status", **key), {"status": "pending"})
-        challenge = options(page)["challenge"]
+        self.assertEqual(self.call("exception_status", **key), {"status": "pending"})
+        config = options(page)
+        self.assertEqual(config["userVerification"], "required")
+        challenge = config["challenge"]
         signed = dict(challenge=challenge, credential=self.key.response(challenge))
         self.assertEqual(self.form("/approve", **signed).status_code, 403)
         no_uv = self.key.response(challenge, uv=False)
         self.assertEqual(self.form("/approve", match="yes", challenge=challenge, credential=no_uv).status_code, 403)
         self.assertEqual(self.form("/approve", match="yes", **signed).status_code, 200)
         self.assertEqual(self.form("/approve", match="yes", **signed).status_code, 403)
+        self.assertFalse(self.provider.calls)
         clock.return_value += item["interval"]
-        self.assertEqual(call("approval_test_status", **key), {"status": "completed", "verified": True})
-        self.assertEqual(call("approval_test_status", **key), {"status": "consumed"})
+        result = self.call("exception_status", **key)
+        self.assertEqual((result["status"], result["count"], result["emails"][0]["body"]), ("completed", 1, "Order 42"))
+        self.assertNotIn("id", result["emails"][0])
+        self.assertEqual(self.call("exception_status", **key), {"status": "consumed"})
+        self.assertEqual(len(self.provider.calls), 1)
         send.assert_called_once()
-        self.configure.assert_not_called()
+
+    @asynccontextmanager
+    async def stdio(self, **env):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(
+            command=sys.executable, args=[str(Path(__file__).resolve().parents[1] / "mail_reader.py")],
+            env={"MAIL_GUARD_URL": self.url, "MAIL_TOKEN_FILE": str(self.path), **env},
+        )
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            yield session
 
     def test_stdio_file_preview_and_one_verified_original(self):
         self.start_kit()
@@ -253,12 +255,7 @@ class Owner(unittest.TestCase):
         downloads.mkdir()
 
         async def exercise():
-            params = StdioServerParameters(command=sys.executable,
-                args=[str(Path(__file__).resolve().parents[1] / "mail_reader.py")],
-                env={"MAIL_GUARD_URL": self.url, "MAIL_TOKEN_FILE": str(self.path),
-                     "MAIL_GUARD_DOWNLOAD_DIR": str(downloads)})
-            async with stdio_client(params) as streams, ClientSession(*streams) as session:
-                await session.initialize()
+            async with self.stdio(MAIL_GUARD_DOWNLOAD_DIR=str(downloads)) as session:
                 tools = {t.name: t for t in (await session.list_tools()).tools}
                 self.assertNotIn("mail_download_attachments", tools)
                 self.assertNotIn("mail_prepare_exception", tools)
@@ -310,15 +307,10 @@ class Owner(unittest.TestCase):
 
     def test_stdio_http_owner_and_single_retrieval(self):
         self.start_kit()
-        self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000", MAIL_APPROVAL_TEST="true")
+        self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000")
 
         async def exercise():
-            params = StdioServerParameters(
-                command=sys.executable, args=[str(Path(__file__).resolve().parents[1] / "mail_reader.py")],
-                env={"MAIL_GUARD_URL": self.url, "MAIL_TOKEN_FILE": str(self.path)},
-            )
-            async with stdio_client(params) as streams, ClientSession(*streams) as session:
-                await session.initialize()
+            async with self.stdio() as session:
                 tools = {t.name: t for t in (await session.list_tools()).tools}
                 self.assertEqual(len(tools), 6)
                 for name in ("mail_search", "mail_sync", "mail_prepare_exception"):
