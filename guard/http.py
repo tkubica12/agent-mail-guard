@@ -4,17 +4,20 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 
 from approval_kit import Busy, SlowDown, Unavailable
 from approval_kit.proof import loads as strict_object
 
 from . import documents, exceptions
-from .approval import NotConfigured
+from .approval import Collection, NotConfigured
 from .model import NotFound, StaleCursor, SyncUnavailable, UserError
 from .quota import Exceeded, configured_quota
 from .service import Policy, configured
 
 MAX_REQUEST = 16 * 1024
+HISTORY = ("prepare_exception", "exception_status")
+APPROVAL_TEST = ("prepare_approval_test", "approval_test_status")
 ROUTES = {
     "policy": set(),
     "prepare_approval_test": set(),
@@ -33,13 +36,22 @@ ROUTES = {
 
 
 def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id: str | None = None) -> tuple[int, dict]:
-    historical = operation in ("prepare_exception", "exception_status")
-    original = operation in ("prepare_attachment", "attachment_status")
-    approval_test = operation in ("prepare_approval_test", "approval_test_status")
-    batch = operation == "attachment_previews"
-    if (operation not in ROUTES or (historical and not exceptions.enabled())
-            or (approval_test and os.getenv("MAIL_APPROVAL_TEST") != "true")):
+    if (operation not in ROUTES or (operation in HISTORY and not exceptions.enabled())
+            or (operation in APPROVAL_TEST and os.getenv("MAIL_APPROVAL_TEST") != "true")):
         return 404, {"error": "Unknown operation."}
+    collection = Collection() if operation in ("approval_test_status", "exception_status", "attachment_status") else None
+    code, result = _dispatch(operation, raw, caller, local_id, collection)
+    if (collection and (caller or local_id)
+            and (operation != "attachment_status" or os.getenv("MAIL_ATTACHMENT_ORIGINALS") == "true")):
+        collection.log(code, result.get("status"))
+    return code, result
+
+
+def _dispatch(operation, raw, caller, local_id, collection):
+    historical = operation in HISTORY
+    original = operation in ("prepare_attachment", "attachment_status")
+    approval_test = operation in APPROVAL_TEST
+    batch = operation == "attachment_previews"
     if len(raw) > MAX_REQUEST:
         return 413, {"error": "Request too large."}
     try:
@@ -77,12 +89,13 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
             logging.error("Mail configuration unavailable")
             return 503, {"error": "Policy unavailable."}
     try:
-        quota = configured_quota(caller)
-        if quota:
-            if batch:
-                quota.charge(operations=units, messages=units)
-            else:
-                quota.charge(operations=1)
+        with collection.measure("quota") if collection else nullcontext():
+            quota = configured_quota(caller)
+            if quota:
+                if batch:
+                    quota.charge(operations=units, messages=units)
+                else:
+                    quota.charge(operations=1)
     except Exceeded:
         return 429, {"error": "Daily limit reached."}
     except Exception:
@@ -91,9 +104,9 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
     expires = None
     try:
         if approval_test:
-            result, expires = exceptions.approval_test(operation, args, caller, local_id)
+            result, expires = exceptions.approval_test(operation, args, caller, local_id, collection)
         elif historical or original:
-            result, expires = exceptions.handle(configured(), operation, args, caller, local_id)
+            result, expires = exceptions.handle(configured(), operation, args, caller, local_id, collection)
         else:
             if not batch:
                 service = configured()
@@ -132,12 +145,15 @@ def dispatch(operation: str, raw: bytes, *, caller: str | None = None, local_id:
         try:
             status_only = operation == "attachment_status" and "attachment" not in result
             messages = 0 if batch or historical or approval_test or status_only else 1
-            quota.charge(messages=result.get("count", messages), bytes=len(json.dumps(result).encode()))
+            with collection.measure("quota") if collection else nullcontext():
+                quota.charge(messages=result.get("count", messages), bytes=len(json.dumps(result).encode()))
         except Exceeded:
             return 429, {"error": "Daily limit reached."}
         except Exception:
             logging.error("Quota unavailable")
             return 503, {"error": "Quota unavailable."}
+    if collection and result.get("status") == "pending":
+        expires = collection.deadline
     if expires is not None and time.time() >= expires:
         return 200, {"status": "expired"}
     return 200, result

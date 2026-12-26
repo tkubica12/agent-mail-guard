@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import secrets
@@ -8,10 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from flask import Flask
 
 from approval_kit import SlowDown, Unavailable
+from approval_kit.proof import fetch
 from authenticator import GOOGLE, OWNER, GoogleIssuer, enrollment, login, sha
 from guard.approval import client, trust
 from guard.gmail import GmailBackend
@@ -129,13 +132,33 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual(set(item), {"status", "request_id", "user_code", "verification_uri", "interval", "expires_at"})
         return item, dict(request_id=item["request_id"])
 
+    def event(self, logs, stage, outcome, code, kit_code=None):
+        record, = logs.records
+        self.assertEqual(record.levelname, "WARNING")
+        self.assertIsNone(record.exc_info)
+        self.assertIsNone(record.stack_info)
+        line = record.getMessage()
+        self.assertEqual(line.splitlines(), [line])
+        data = json.loads(line)
+        timings = {name: data.pop(name) for name in
+                   ("duration_ms", "quota_ms", "store_ms", "identity_ms", "poll_ms", "reevaluate_ms")}
+        self.assertIs(type(timings["duration_ms"]), int)
+        for value in timings.values():
+            if value is not None:
+                self.assertIs(type(value), int)
+                self.assertTrue(0 <= value <= timings["duration_ms"])
+        self.assertEqual(data, dict(event="approval.status", component="guard", stage=stage,
+                                    outcome=outcome, http_status=code, kit_http_status=kit_code))
+        return timings
+
     def test_opt_in_requires_a_caller_an_enrolled_key_and_exact_input(self):
-        policy = post("policy")
-        for flag in (None, "false", "True", "1"):
-            if flag:
-                self.env["MAIL_APPROVAL_TEST"] = flag
-            for route in ("prepare_approval_test", "approval_test_status"):
-                self.assertEqual(post(route)[0], 404)
+        with self.assertNoLogs("guard.approval"):
+            policy = post("policy")
+            for flag in (None, "false", "True", "1"):
+                if flag:
+                    self.env["MAIL_APPROVAL_TEST"] = flag
+                for route in ("prepare_approval_test", "approval_test_status"):
+                    self.assertEqual(post(route)[0], 404)
         self.env["MAIL_APPROVAL_TEST"] = "true"
         self.assertEqual(post("policy"), policy)
         self.assertEqual(post("prepare_approval_test")[0], 404)
@@ -164,12 +187,145 @@ class ApprovalTest(unittest.TestCase):
         for change in (dict(MAIL_APPROVAL_TEST="false"), dict(MAIL_MAILBOX_ID="another")):
             with patch.dict(self.env, change):
                 self.assertEqual(post("approval_test_status", **key)[0], 404)
-        with ThreadPoolExecutor(4) as pool:
+        with self.assertLogs("guard.approval") as logs, ThreadPoolExecutor(4) as pool:
             replies = list(pool.map(lambda _: post("approval_test_status", **key), range(8)))
         self.assertEqual(replies.count((200, {"status": "completed", "verified": True})), 1)
         self.assertEqual(sum(code == 429 or data == {"status": "consumed"} for code, data in replies), 7)
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertEqual(len(events), 8)
+        self.assertEqual([e["outcome"] for e in events if e["reevaluate_ms"] is not None], ["completed"])
         self.assertEqual(post("approval_test_status", **key), (200, {"status": "consumed"}))
         self.assertEqual(dispatch("approval_test_status", raw, local_id="other")[0], 404)
+
+    def test_status_distinguishes_transport_http_and_invalid_task_without_logging_inputs(self):
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.kit.enroll()
+        item, key = self.prepare()
+        private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token
+        self.kit.fetch.side_effect = fetch  # Exercise the pinned SDK down to the HTTP opener.
+        with patch("time.time", return_value=int(time.time())) as clock, patch("guard.approval.time") as timer:
+            timer.monotonic_ns.return_value = 0
+            for fault, elapsed, stage, reason, observed in (
+                (TimeoutError(private), 4, "poll", "timeout", None),
+                (URLError(TimeoutError(private)), 8, "poll", "timeout", None),
+                (ConnectionResetError(private), 7, "poll", "transport", None),
+                (HTTPError(private, 404, private, {}, None), 10500, "poll", "http_error", 404),
+                (HTTPError(private, 503, private, {}, None), 24, "poll", "http_error", 503),
+                (b"not json", 2, "poll", "rejected", None),
+                (b'{"task":{"status":"pending"}}', 6, "check", "rejected", 200),
+            ):
+                def failed_get(request, timeout):
+                    self.assertEqual(request.get_method(), "GET")
+                    timer.monotonic_ns.return_value += elapsed * 1_000_000
+                    if isinstance(fault, Exception):
+                        raise fault
+                    response = io.BytesIO(fault)
+                    response.status = 200
+                    return response
+
+                with self.subTest(reason=reason, elapsed=elapsed), \
+                        patch("urllib.request.OpenerDirector.open", side_effect=failed_get) as call, \
+                        self.assertLogs("guard.approval") as logs:
+                    self.assertEqual(post("approval_test_status", **key),
+                                     (404, {"error": "Request unavailable. No access granted."}))
+                    call.assert_called_once()
+                timing = self.event(logs, stage, reason, 404, observed)
+                self.assertEqual((timing["poll_ms"], timing["duration_ms"]), (elapsed, elapsed))
+                self.assertIsNone(timing["reevaluate_ms"])
+                clock.return_value += item["interval"]
+
+    def test_pending_cannot_outlive_the_local_deadline(self):
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.kit.enroll()
+        with patch("time.time", return_value=int(time.time())) as clock:
+            _, key = self.prepare()
+            clock.return_value += 299
+
+            def delayed(*args, **kwargs):
+                reply = self.kit.call(*args, **kwargs)
+                self.assertEqual(reply["task"]["status"], "pending")
+                clock.return_value += 1
+                return reply
+
+            self.kit.fetch.reset_mock()
+            self.kit.fetch.side_effect = delayed
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("approval_test_status", **key), (200, {"status": "expired"}))
+            self.event(logs, "total", "expired", 200, 200)
+            self.assertEqual(post("approval_test_status", **key), (200, {"status": "expired"}))
+            self.kit.fetch.assert_called_once()
+
+    def test_repeated_polls_reserve_before_identity_and_only_terminal_replay_skips_the_blob_write(self):
+        self.env.update(MAIL_APPROVAL_TEST="true",
+                        MAIL_APPROVAL_API_RESOURCE="api://00000000-0000-0000-0000-000000000001",
+                        MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust")
+        remote = Blob()
+        self.enterContext(patch("guard.quota.managed_identity_token", return_value="synthetic"))
+        store = self.enterContext(patch("guard.quota.open_request", side_effect=remote))
+        identity = self.enterContext(patch("guard.approval.managed_identity_token", return_value=self.kit.token))
+        self.kit.enroll(azure=True)
+        with patch("time.time", return_value=int(time.time())) as clock:
+            code, item = post("prepare_approval_test", "caller")
+            self.assertEqual(code, 200)
+            key = dict(request_id=item["request_id"])
+
+            def poll():
+                return post("approval_test_status", "caller", **key)
+
+            self.kit.fetch.reset_mock()
+            for _ in range(12):
+                clock.return_value += 6.5
+                store.reset_mock()
+                with self.assertLogs("guard.approval") as logs:
+                    self.assertEqual(poll(), (200, {"status": "pending"}))
+                timings = self.event(logs, "total", "pending", 200, 200)
+                self.assertIsNotNone(timings["identity_ms"])
+                self.assertIsNotNone(timings["poll_ms"])
+                self.assertIsNone(timings["reevaluate_ms"])
+                self.assertEqual([call.args[0].get_method() for call in store.call_args_list], ["GET", "PUT"])
+            self.assertEqual(self.kit.fetch.call_count, 12)
+            self.kit.fetch.reset_mock()
+            identity.reset_mock()
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(poll()[0], 429)
+            self.assertIsNone(self.event(logs, "reserve", "limited", 429)["poll_ms"])
+            identity.assert_not_called()
+            clock.return_value += 6.5
+            identity.side_effect = TimeoutError(self.kit.token)
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(poll()[0], 502)
+            self.event(logs, "identity", "timeout", 502)
+            self.assertEqual(poll()[0], 429)
+            identity.assert_called_once()
+            self.kit.fetch.assert_not_called()
+            identity.side_effect = None
+            self.kit.decide(item["user_code"], azure=True)
+            clock.return_value += 6.5
+            with patch("guard.approval.LOGGER.warning", side_effect=OSError("private")):
+                self.assertEqual(poll(), (200, {"status": "completed", "verified": True}))
+            self.assertEqual(self.kit.fetch.call_count, 2)
+            store.reset_mock()
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(poll(), (200, {"status": "consumed"}))
+            self.assertIsNone(self.event(logs, "total", "consumed", 200)["poll_ms"])
+            self.assertEqual([call.args[0].get_method() for call in store.call_args_list], ["GET"])
+            self.assertEqual(self.kit.fetch.call_count, 2)
+
+    def test_local_terminal_record_cannot_invent_a_wait_or_grant(self):
+        self.env["MAIL_APPROVAL_TEST"] = "true"
+        self.kit.enroll()
+        item, key = self.prepare()
+        self.kit.decide(item["user_code"], allow=False)
+        self.assertEqual(post("approval_test_status", **key), (200, {"status": "denied"}))
+        api = client(azure=False)
+        self.kit.fetch.reset_mock()
+        for invalid in ("pending", "completed", item["user_code"]):
+            api.trust.store.update(api.key, lambda current: dict(current, status=invalid), {})
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("approval_test_status", **key),
+                                 (404, {"error": "Request unavailable. No access granted."}))
+            self.event(logs, "reserve", "rejected", 404)
+        self.kit.fetch.assert_not_called()
 
     def test_rejects_missing_evidence_and_even_signed_non_test_parameters(self):
         self.env["MAIL_APPROVAL_TEST"] = "true"
@@ -184,7 +340,9 @@ class ApprovalTest(unittest.TestCase):
             return reply
 
         self.kit.fetch.side_effect = omit_proof
-        self.assertEqual(post("approval_test_status", **key)[0], 404)
+        with self.assertLogs("guard.approval") as logs:
+            self.assertEqual(post("approval_test_status", **key)[0], 404)
+        self.assertIsNotNone(self.event(logs, "verify", "rejected", 404, 200)["reevaluate_ms"])
         self.kit.fetch.side_effect = self.kit.call
         with patch("time.time", return_value=time.time() + 301):
             self.assertEqual(post("approval_test_status", **key), (200, {"status": "expired"}))
@@ -328,6 +486,7 @@ class Historical(unittest.TestCase):
 
         remote = Blob()
         with patch("guard.approval.managed_identity_token", return_value=token) as identity, \
+                patch("jwt.PyJWKClient.fetch_data", return_value=issuer.jwks()), \
                 patch("approval_kit.proof.fetch", side_effect=keys), \
                 patch("guard.quota.managed_identity_token", return_value="synthetic"), \
                 patch("guard.quota.open_request", side_effect=remote):
@@ -437,5 +596,8 @@ class Historical(unittest.TestCase):
         key = self.decide(self.prepare())
         self.assertEqual(post("exception_status", **key)[1]["count"], 1)
         key = self.decide(self.prepare())
-        self.assertEqual(post("exception_status", **key)[0], 429)
+        with self.assertLogs("guard.approval") as logs:
+            self.assertEqual(post("exception_status", **key)[0], 429)
+        event = json.loads(logs.records[0].getMessage())
+        self.assertEqual((event["stage"], event["outcome"], event["kit_http_status"]), ("quota", "limited", 200))
         self.assertEqual(post("exception_status", **key)[1], {"status": "consumed"})

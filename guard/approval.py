@@ -7,13 +7,15 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from approval_kit import Busy, Client, SlowDown, Trust, Unavailable
 
 from .azure import managed_identity_token
-from .quota import BlobStore, SQLiteStore
+from .quota import BlobStore, Exceeded, SQLiteStore
 
 MAX_ENROLLMENT = 16 * 1024
 RESOURCE = r"(?:api://)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
@@ -22,6 +24,115 @@ LOGGER = logging.getLogger(__name__)
 
 class NotConfigured(ValueError):
     """Approval configuration is missing or invalid."""
+
+
+def _emit(event):
+    try:
+        LOGGER.warning(json.dumps(event, separators=(",", ":")))
+    except (OSError, RuntimeError, ValueError):
+        # A disconnected log sink cannot undo a commit or change the response.
+        pass
+
+
+def _failure(exc):
+    # The pinned SDK suppresses transport errors, retaining the typed context.
+    cause = exc.__context__ if isinstance(exc, (Unavailable, Busy, SlowDown)) and exc.__suppress_context__ else exc
+    if isinstance(cause, HTTPError):
+        code = cause.code
+        if type(code) is int and code in (400, 401, 403, 404, 409, 429, 500, 502, 503, 504):
+            return "http_error", code
+        return "http_error", None
+    if isinstance(cause, TimeoutError) or isinstance(cause, URLError) and isinstance(cause.reason, TimeoutError):
+        return "timeout", None
+    if isinstance(cause, (OSError, HTTPException)):
+        return "transport", None
+    if isinstance(exc, sqlite3.Error):
+        return "storage_error", None
+    if isinstance(exc, (Exceeded, SlowDown)):
+        return "limited", None
+    if isinstance(exc, Busy):
+        return "busy", None
+    if isinstance(exc, Unavailable):
+        return "rejected", None
+    return "error", None
+
+
+class Collection:
+    """Request-local deadline and timing for one status call."""
+
+    def __init__(self):
+        self.deadline = None
+        self.started = time.monotonic_ns()
+        self.elapsed = dict.fromkeys(("quota", "store", "identity", "poll", "reevaluate"))
+        self.stage = "request"
+        self.failure = self.kit_http_status = None
+
+    @contextmanager
+    def measure(self, stage):
+        started = time.monotonic_ns()
+        try:
+            yield
+        except Exception as exc:
+            if self.failure is None:  # Keep the innermost failure, e.g. identity inside poll.
+                self.stage = stage
+                self.failure, code = _failure(exc)
+                if stage in ("poll", "reevaluate"):
+                    self.kit_http_status = code
+            raise
+        finally:
+            field = "store" if stage in ("reserve", "anchor", "consume") else stage
+            self.elapsed[field] = (self.elapsed[field] or 0) + time.monotonic_ns() - started
+
+    def log(self, code, status):
+        stage = self.stage
+        if code == 200:
+            stage = "total"
+            outcome = status if status in ("pending", "completed", "denied", "expired", "consumed") else "error"
+        else:
+            outcome = self.failure or {400: "invalid", 404: "rejected", 409: "busy", 413: "invalid",
+                                       422: "rejected", 429: "limited"}.get(code, "error")
+        timings = {name + "_ms": ns // 1_000_000 if ns is not None else None for name, ns in self.elapsed.items()}
+        _emit(dict(event="approval.status", component="guard", stage=stage, outcome=outcome,
+                   http_status=code, kit_http_status=self.kit_http_status,
+                   duration_ms=(time.monotonic_ns() - self.started) // 1_000_000, **timings))
+
+
+class _ClaimStore:
+    def __init__(self, store, collection):
+        self.store = store
+        self.collection = collection
+
+    def read(self, key):
+        with self.collection.measure("anchor"):
+            return self.store.read(key)
+
+    def update(self, key, change, initial):
+        reserve = self.collection.deadline is None
+        with self.collection.measure("reserve" if reserve else "consume"):
+            # Only a bound terminal replay returns the unchanged snapshot. Both
+            # next_poll and consumption still require a confirmed atomic write.
+            item = self.store.update(key, change, initial, skip_unchanged=reserve)
+            if "status" not in item:
+                # The SDK returns no expiry for pending. Check the local deadline
+                # again at release, after the round trip and final quota charge.
+                self.collection.deadline = item["expires"]
+            elif item["status"] not in ("denied", "expired", "consumed"):
+                raise Unavailable()
+            elif not reserve:
+                self.collection.stage = "release"
+            return item
+
+
+class _StatusClient(Client):
+    def _call(self, path, body=None, *, key=None):
+        # Delegate the entire exchange, including authentication, to the pinned SDK.
+        collection = self.trust.store.collection
+        collection.kit_http_status = None
+        with collection.measure("poll" if body is None else "reevaluate"):
+            reply = super()._call(path, body, key=key)
+        collection.kit_http_status = 200
+        collection.stage = "check" if body is None else "verify"
+        return reply
 
 
 def local_token(setting, *, create=False):
@@ -42,7 +153,7 @@ def local_token(setting, *, create=False):
     return token
 
 
-def trust(*, azure):
+def trust(*, azure, collection=None):
     origin = os.environ["MAIL_APPROVAL_ORIGIN"]
     if azure:
         if not origin.startswith("https://"):
@@ -50,28 +161,32 @@ def trust(*, azure):
         store = BlobStore(os.environ["MAIL_APPROVAL_TRUST_BLOB_URL"])
     else:
         store = SQLiteStore(os.environ["MAIL_APPROVAL_TRUST_DB"])
+    if collection:
+        store = _ClaimStore(store, collection)
     return Trust(store, origin=origin, audience=os.environ["MAIL_APPROVAL_AUDIENCE"],
                  app_id=os.environ["MAIL_APPROVAL_APP_ID"], owner=os.environ["MAIL_APPROVAL_OWNER"],
                  client_id=os.environ["MAIL_APPROVAL_GOOGLE_CLIENT_ID"], email=os.environ["MAIL_APPROVAL_OWNER_EMAIL"])
 
 
-def client(*, azure):
+def client(*, azure, collection=None):
     try:
-        anchors = trust(azure=azure)
+        anchors = trust(azure=azure, collection=collection)
         if azure:
             resource = os.environ["MAIL_APPROVAL_API_RESOURCE"]
             if not re.fullmatch(RESOURCE, resource):
                 raise NotConfigured("Invalid approval API resource")
 
             def token():
-                return managed_identity_token(resource)
+                with collection.measure("identity") if collection else nullcontext():
+                    return managed_identity_token(resource)
 
             base_url = None
         else:
             token = local_token("MAIL_APPROVAL_API_TOKEN_FILE")
             base_url = os.getenv("MAIL_APPROVAL_BASE_URL")
-        return Client(anchors, token=token, base_url=base_url, resource_type="mailbox",
-                      resource_id=os.environ["MAIL_MAILBOX_ID"])
+        factory = _StatusClient if collection else Client
+        return factory(anchors, token=token, base_url=base_url, resource_type="mailbox",
+                       resource_id=os.environ["MAIL_MAILBOX_ID"])
     except (KeyError, ValueError, OSError):
         raise NotConfigured("Approval configuration unavailable") from None
 
@@ -119,11 +234,7 @@ def log_enrollment(started, diagnostic_id, status, *, stage="request", outcome="
     event = dict(event="approval.enrollment", component="guard", diagnostic_id=diagnostic_id,
                  stage=stage, outcome=outcome, http_status=status,
                  duration_ms=(time.monotonic_ns() - started) // 1_000_000)
-    try:
-        LOGGER.warning(json.dumps(event, separators=(",", ":")))
-    except (OSError, RuntimeError):
-        # A disconnected log sink cannot undo a committed key or change the response.
-        pass
+    _emit(event)
 
 
 def enrollment_response(raw, *, azure, diagnostic_id=None):

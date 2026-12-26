@@ -142,6 +142,9 @@ class Assertions(unittest.TestCase):
                 patch("guard.quota.managed_identity_token", return_value="synthetic"), \
                 patch("guard.quota.open_request", side_effect=conflict):
             key = self.approved("first")
-            self.assertEqual(post("exception_status", "first", **key)[0], 404)
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("exception_status", "first", **key)[0], 404)
+            event = json.loads(logs.records[0].getMessage())
+            self.assertEqual((event["stage"], event["outcome"]), ("consume", "rejected"))
             self.assertEqual(post("exception_status", "first", **key), (200, {"status": "consumed"}))
         self.assertFalse(self.provider.calls)

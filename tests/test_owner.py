@@ -167,7 +167,8 @@ class Owner(unittest.TestCase):
             return fetch(self.url + "/api/" + operation, data=json.dumps(args).encode(), headers=headers)
 
         item = call("prepare_approval_test")
-        self.assertEqual(call("prepare_approval_test"), item)
+        key = dict(request_id=item["request_id"])
+        self.assertEqual(call("approval_test_status", **key), {"status": "pending"})
         send.assert_called_once()
         _, target, link, _, _ = send.call_args.args
         self.assertEqual(target, subscription)
@@ -179,6 +180,8 @@ class Owner(unittest.TestCase):
         for text in (item["user_code"], "Approval test only", "Mode (no mail access)", "TEST", 'name="match"'):
             self.assertIn(text, page.text)
         self.assertEqual(self.form("/open", link=link).status_code, 403)
+        clock = self.enterContext(patch("time.time", return_value=time.time() + item["interval"]))
+        self.assertEqual(call("approval_test_status", **key), {"status": "pending"})
         challenge = options(page)["challenge"]
         signed = dict(challenge=challenge, credential=self.key.response(challenge))
         self.assertEqual(self.form("/approve", **signed).status_code, 403)
@@ -186,7 +189,7 @@ class Owner(unittest.TestCase):
         self.assertEqual(self.form("/approve", match="yes", challenge=challenge, credential=no_uv).status_code, 403)
         self.assertEqual(self.form("/approve", match="yes", **signed).status_code, 200)
         self.assertEqual(self.form("/approve", match="yes", **signed).status_code, 403)
-        key = dict(request_id=item["request_id"])
+        clock.return_value += item["interval"]
         self.assertEqual(call("approval_test_status", **key), {"status": "completed", "verified": True})
         self.assertEqual(call("approval_test_status", **key), {"status": "consumed"})
         send.assert_called_once()

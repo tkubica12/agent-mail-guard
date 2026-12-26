@@ -56,14 +56,16 @@ class SQLiteStore:
                 return None
         return json.loads(row[0]) if row else None
 
-    def update(self, key, change, initial):
+    def update(self, key, change, initial, *, skip_unchanged=False):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS quotas (key TEXT PRIMARY KEY, counters TEXT NOT NULL)")
             row = db.execute("SELECT counters FROM quotas WHERE key = ?", (key,)).fetchone()
             current = json.loads(row[0]) if row else initial
             updated = change(current)
-            db.execute("INSERT OR REPLACE INTO quotas VALUES (?, ?)", (key, json.dumps(updated)))
+            encoded = json.dumps(updated)
+            if not (skip_unchanged and row and updated is current and encoded == row[0]):
+                db.execute("INSERT OR REPLACE INTO quotas VALUES (?, ?)", (key, encoded))
             return updated
 
 
@@ -92,7 +94,7 @@ class BlobStore:
                 return None
             raise
 
-    def update(self, key, change, initial):
+    def update(self, key, change, initial, *, skip_unchanged=False):
         # Re-evaluate the transition on each conflict. No external side effects
         # (in particular no mail reads) until this write has been confirmed.
         for attempt in range(8):
@@ -101,17 +103,22 @@ class BlobStore:
                     etag = response.headers.get("ETag")
                     if not etag:
                         raise RuntimeError("Missing state version")
-                    current = json.load(response)
+                    previous = response.read()
+                    current = json.loads(previous)
                     condition = {"If-Match": etag}
             except HTTPError as exc:
                 if exc.code != 404 or exc.headers.get("x-ms-error-code") != "BlobNotFound":
                     raise
+                previous = None
                 current = initial
                 condition = {"If-None-Match": "*"}
             updated = change(current)
+            encoded = json.dumps(updated).encode()
+            if skip_unchanged and updated is current and encoded == previous:
+                return updated
             headers = {"x-ms-blob-type": "BlockBlob", "Content-Type": "application/json", **condition}
             try:
-                with self._request(key, headers, json.dumps(updated).encode()) as response:
+                with self._request(key, headers, encoded) as response:
                     if response.status != 201:
                         raise RuntimeError("Counter write not confirmed")
                     return updated

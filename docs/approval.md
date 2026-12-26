@@ -48,6 +48,54 @@ requests per 15 minutes with mail approvals. **Do not prepare again to check
 the result**: after collection this starts a new request. Switch the test
 off when finished. Both routes default to `404` for authenticated callers.
 
+## Diagnosing a wait
+
+Only a validated Kit reply can return `pending`. Each active poll reserves
+the next five-second interval in the guard's store **before** calling the Kit.
+An early poll returns `429` without a Kit call. A delayed `pending` that
+outlives the local deadline becomes `expired`. A `404` is **not** a wait or
+an approval: stop polling and investigate. Do not repeat preparation or the
+operation. A lost response may have followed consumption.
+
+For `approval_test_status`, `exception_status` and `attachment_status`, the
+guard emits one `approval.status` warning per authenticated dispatch with
+the feature switch on. For example, a Kit GET timeout can look like this:
+
+```json
+{"event":"approval.status","component":"guard","stage":"poll","outcome":"timeout","http_status":404,"kit_http_status":null,"duration_ms":10085,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":10030,"reevaluate_ms":null}
+```
+
+`http_status` is the guard's response. `kit_http_status` describes the
+last SDK exchange: `200` for a returned JSON object (not proof of consent),
+an observed HTTP error (400, 401, 403, 404, 409, 429, 500, 502, 503 or 504),
+or `null` if no such status is known. For example, an upstream `404` gives
+`poll` / `http_error` with `kit_http_status:404`. The same public error can
+come from a caller mismatch at `reserve`, with no Kit call.
+
+| Stage | What to check |
+|---|---|
+| `request`, `quota` | Input, configuration, policy or daily limits, including final charging. |
+| `reserve`, `anchor`, `consume` | Caller and scope, durable poll reservation, pinned key or atomic single-use write. |
+| `identity`, `poll`, `reevaluate` | Managed identity for the Kit, SDK status GET or fresh evaluation POST. |
+| `check`, `verify`, `release` | Task binding, decision and signature, or the guard's final scope and result checks. |
+| `total` | Returned `pending`, `completed`, `denied`, `expired` or `consumed`. |
+
+Failure outcomes are `invalid`, `limited`, `busy`, `rejected`, `timeout`,
+`transport`, `http_error`, `storage_error` or `error`. A timeout needs a
+typed exception, not just a long duration. The SDK's ten-second network
+timeout is not an end-to-end deadline. Times are monotonic milliseconds,
+rounded down; `null` means the step was not entered. `duration_ms` covers
+dispatch, `quota_ms` includes configuration and both charges, `store_ms`
+combines guard approval storage calls. Blob times include storage identity
+lookup. `poll_ms` and `reevaluate_ms` include Kit token lookup (`identity_ms`
+is its combined time, including cache hits). Do not sum overlapping times.
+
+Check stderr or `FunctionAppLogs` with `Function.<route>.User` at `Warning`.
+Compare timings in the same window with [Kit v0.2.1's `approval.poll` events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.1/deploy/README.md#diagnosing-task-polling).
+These events have **no identifiers** for joining individual calls. They omit
+URLs, credentials, codes, payloads and exception text. Keep request and
+dependency tracing off. Neither a log entry nor its absence proves delivery.
+
 ## One original file
 
 Suppose the owner asks for the original `invoice.csv`, not a sanitized preview.

@@ -786,7 +786,11 @@ Only the guard may read or write its trust and single-use state.
 
 Only the caller gets the result. A failed or lost collection cannot be replayed.
 An unavailable Kit can interrupt a request; a pending local reservation can
-remain until expiry. Poll a decision to close it before preparing another.
+remain until expiry. A `404` is not `pending`. See
+[diagnosing a wait](docs/approval.md#diagnosing-a-wait) before taking any
+further action. A bound terminal replay reads the existing status without a
+Kit call or rewriting the approval record. Reserving an active poll and
+consuming a grant still require acknowledged writes.
 For active features `/api/policy` checks local settings, not enrollment or
 network reachability. Missing required settings return `503`.
 
@@ -799,10 +803,12 @@ Treat deployment packages, storage administration and settings as privileged.
 
 ### Owner site setup
 
-Follow the [Kit v0.2.0 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md)
+Follow the [Kit v0.2.1 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.1/deploy/README.md)
 to run it separately with its own storage and Google OAuth client. Its SDK
-is identical to the [pinned build input](#build-inputs). The v0.1.0 service
-still works with manual codes, without diagnostic IDs. Keep `MAIL_APPROVAL_TEST`,
+is identical to the [pinned build input](#build-inputs). Prefer v0.2.1
+for read-only status lookups and polling diagnostics. The v0.2.0 service
+also supports notifications; v0.1.0 works with manual codes, without
+diagnostic IDs. Keep `MAIL_APPROVAL_TEST`,
 `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS` off during setup.
 Use a distinct app per guard and one fixed owner per mailbox. Configure
 these values on the guard to match the Kit registry:
@@ -904,7 +910,7 @@ PYTHONPATH="$KIT_DIR" python -m unittest discover -s tests -v
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
-For the notification test, use a Kit v0.2.0 checkout containing the pinned
+For the notification test, use a Kit v0.2.1 or v0.2.0 checkout containing the pinned
 SDK commit and its local requirements. The test replaces the push transport;
 on v0.1.0 it is skipped.
 For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`

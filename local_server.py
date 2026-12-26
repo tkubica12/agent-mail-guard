@@ -70,10 +70,10 @@ def application(token: bytes):
 if __name__ == "__main__":
     from waitress import serve
 
-    # Waitress prefixes root log messages. Keep just this event as raw JSON.
-    enrollment_log = logging.getLogger("guard.approval")
-    enrollment_log.addHandler(logging.StreamHandler())
-    enrollment_log.propagate = False
+    # Waitress prefixes root log messages. Keep approval events as raw JSON.
+    approval_log = logging.getLogger("guard.approval")
+    approval_log.addHandler(logging.StreamHandler())
+    approval_log.propagate = False
     token = Path(os.environ["MAIL_TOKEN_FILE"]).read_bytes().strip()
     for key in ("IMAP_USER", "IMAP_PASSWORD"):
         if key + "_FILE" in os.environ:

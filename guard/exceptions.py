@@ -172,11 +172,11 @@ def _original(service, message_id, attachment_id):
     return approved, item.content
 
 
-def _requester(caller, local_id):
+def _requester(caller, local_id, collection):
     if not (local_id if caller is None else caller):
         raise Unavailable()
     principal = ["local", local_id] if caller is None else ["aad", caller.lower()]
-    return client(azure=caller is not None), principal
+    return client(azure=caller is not None, collection=collection), principal
 
 
 def _request_id(args):
@@ -186,11 +186,11 @@ def _request_id(args):
     return key
 
 
-def approval_test(operation, args, caller, local_id):
+def approval_test(operation, args, caller, local_id, collection):
     kind = "approval_test"
     expected = {"mode": "TEST"}
     key = _request_id(args) if operation == "approval_test_status" else None
-    approvals, principal = _requester(caller, local_id)
+    approvals, principal = _requester(caller, local_id, collection)
     if operation == "prepare_approval_test":
         if not approvals.trust.anchor():
             raise Unavailable()
@@ -203,13 +203,13 @@ def approval_test(operation, args, caller, local_id):
     return dict(status="completed", verified=True), expires
 
 
-def handle(service, operation, args, caller, local_id):
+def handle(service, operation, args, caller, local_id, collection):
     attachment = operation in ("prepare_attachment", "attachment_status")
     if attachment and not describe(service.policy)["attachment_originals"]:
         raise PolicyError("Original files are disabled. Check policy.")
     if not attachment and not describe(service.policy)["exceptions"]["enabled"]:
         raise PolicyError("Historical access is not available. Check policy.")
-    approvals, principal = _requester(caller, local_id)
+    approvals, principal = _requester(caller, local_id, collection)
     kind = "attachment" if attachment else "history"
     if operation in ("prepare_exception", "prepare_attachment"):
         approved = _original(service, **args)[0] if attachment else scope(service.policy, **args)
