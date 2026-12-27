@@ -493,19 +493,59 @@ no in-process parser. No enrollment, historical access or original files.
 Blob, Gmail Gateway and Key Vault require an App Service-compatible identity
 endpoint and header. Missing credentials or failed checks do not release mail.
 
-**[Connector Namespace Hosted MCP](https://learn.microsoft.com/azure/connector-namespace/connector-namespace-hosted-mcp)
-([BYOI preview](https://techcommunity.microsoft.com/blog/integrationsonazureblog/bring-your-own-image-and-azure-cosmos-db-mcp-server-in-connector-namespace-hoste/4574177)):**
-candidate image, not a verified Azure deployment. The namespace handles
-[inbound Entra and downstream identity](https://learn.microsoft.com/azure/connector-namespace/hosted-mcp-dev-guide).
-Confirm registry support (direct GHCR vs a private ACR copy), `/mcp` and
-port routing, Host and verifiable bearer delivery, identity endpoint,
-secret/model mounts and egress before connecting a mailbox. Do not assume
-arbitrary callback routes or persistent disks.
-
 The [experimental workflow](.github/workflows/experimental-mcp.yml) only
 publishes tested Linux amd64 builds on owner pushes to its named branch as
 `ghcr.io/tkubica12/agent-mail-guard:experimental-mcp-<full-commit-sha>`.
 Use the digest from a successful publish job. No stable or `latest` tag.
+
+### Connector Namespace Hosted MCP: synthetic trial only
+
+Verified in Sweden Central with the [experimental image](https://github.com/tkubica12/agent-mail-guard/actions/runs/52136170116)
+and [bring-your-own-image preview](https://learn.microsoft.com/azure/connector-namespace/connector-namespace-hosted-mcp).
+Use a publicly pullable GHCR image, route `/mcp`, port `8080`, API key
+authentication disabled and a user-only [access policy](https://learn.microsoft.com/azure/connector-namespace/hosted-mcp-dev-guide#access-policy).
+The tested ARM resource was `Microsoft.Web/connectorGateways/mcpServerConfigs`
+(`2026-05-01-preview`), kind `HostedMcpServer`, with
+`properties.hostedMcpServer.hostedMcpServerId=mcp-container`. Set
+`containerImage.image`, `containerImage.endpoint.{route,port}` and the
+`configuration` environment map under `hostedMcpServer`. Changing the image
+required recreating the server. Recheck its access policy afterwards.
+
+The client authenticates to the namespace with Entra for `https://apihub.azure.com`.
+The container receives a **different, shared platform app token**. It identifies
+neither the namespace nor the end user. Do not trust forwarded identity headers.
+To opt in, configure these non-secret values:
+
+| Setting | Required trial value |
+|---|---|
+| `MAIL_MCP_HOSTED_TRIAL_APP_ID` | Exact platform application ID (`azp`); omit to keep normal authentication. |
+| `MAIL_MCP_TENANT_ID`, `MAIL_MCP_AUDIENCE` | Platform token tenant and audience GUIDs. |
+| `ALLOWED_CALLER_OBJECT_IDS` | One platform service principal object ID (`oid`). |
+| `MAIL_BACKEND`, `MAIL_ACCESS`, `MAIL_DETECTOR` | `imap`, `metadata`, `off`, respectively. |
+| `MAIL_MAX_RESULTS` | `1` in the verified trial. |
+
+Only this trial substitutes the pinned `azp` for `MailGuard.Read`. Signature,
+issuer, tenant, audience, lifetime, app-only v2 claims and exact `oid` remain
+mandatory. The sole allowed Host is `<ADC_SANDBOX_ID>--8080.<ADC_PROXY_DNS_SUFFIX>`
+from the sandbox environment (canonical lowercase UUID and `<region>.adcproxy.io`).
+These claims and host conventions are observations, not a Microsoft contract.
+Omit `MAIL_MCP_HOST`, `MAIL_TOKEN_FILE`, `IMAP_*`, `KEY_VAULT_URI`, daily
+limits and attachment settings. Never put secrets in `configuration`.
+
+Three live MCP 2025-11-25 test rounds succeeded. Median round trips were 3.223 s
+for `initialize`, 3.465 s for `notifications/initialized`, 3.252 s for
+`tools/list` and 3.322 s for `mail_policy`. The catalog contained `mail_policy`,
+`mail_search` and `mail_sync`. `mail_search` with `max_results=1` returned the
+expected tool error `Mail service unavailable.` (3.412 s median): no IMAP
+credentials, no mailbox connection. This does not verify a successful mail read.
+
+**Not for real mail.** Each request observed a fresh sandbox. Private Horizon
+assets (about 289 MiB) are absent from the image; delivery, memory use and
+repeated initialization were not tested. [Daily quotas](#quotas) would need
+durable private Blob storage and a verified caller for separate buckets.
+The namespace managed identity is shared by its servers. Do not grant it
+mailbox secret or quota access in a shared namespace. Real use needs isolated
+downstream permissions and verifiable namespace and caller binding.
 
 ## Azure Functions
 
