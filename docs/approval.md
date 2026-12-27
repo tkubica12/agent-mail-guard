@@ -1,6 +1,6 @@
 # How Mail Guard and Approval Kit work together
 
-The **guard** controls the mailbox. **[Agent Approval Kit](https://github.com/tkubica12/agent-approval-kit)**
+The **guard** controls the mailbox. **[Agent Approval Kit v0.2.4](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/README.md)**
 lets the owner review one request on a device the agent cannot control.
 They have separate stores. The Kit's identity can only call the guard's
 enrollment endpoint. The agent has no approval tool.
@@ -25,6 +25,11 @@ and [one original file](#one-original-file) independently. Neither starts
 automatically when the agent hits a policy limit.
 
 ## Diagnosing a wait
+
+Keep the guard and Kit clocks synchronized. During preparation, if the
+initial evaluation arrives up to one second early, the Kit waits once and
+then checks the original five-minute window. It does not extend the
+deadline or repeat the request.
 
 Wait at least five seconds **after** a `pending` reply. Never overlap polls.
 Five seconds is the minimum interval, not a network timeout. The guard
@@ -54,8 +59,9 @@ for a fresh attempt. Both GET attempts and Kit identity lookup share 18 s.
 After an approved GET, the guard atomically extends the reservation only
 if the stored request, caller, scope and poll timestamp still match. A
 newer poll supersedes a slow one: the older caller cannot send the POST.
-The guard keeps the GET's socket private for that one POST, opening a new
-connection only if the original closed or the service or credential changed.
+The guard reserves the GET's socket for that one POST. It opens a new
+connection if the original closed, the 30-second reuse window elapsed or
+the service or credential changed.
 The POST gets a separate 15 s including identity lookup, bounded by the
 renewed reservation. A timeout, broken connection or Kit `500`, `502`,
 `503` or `504` here gives the re-evaluation error. **Only the GET can
@@ -109,7 +115,10 @@ lookup. `poll_ms` and `reevaluate_ms` include Kit token lookup (`identity_ms`
 is its combined time, including cache hits). Do not sum overlapping times.
 
 Check stderr or `FunctionAppLogs` with `Function.<route>.User` at `Warning`.
-Compare timings in the same window with [Kit v0.2.2's `approval.poll` and `approval.evaluate` events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.2/deploy/README.md#diagnosing-task-polling).
+Compare timings in the same window with the Kit's
+[`approval.poll`](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#diagnosing-task-polling)
+and [`approval.evaluate`](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#diagnosing-re-evaluation-and-app-launch)
+events.
 These events have **no identifiers** for joining individual calls. They omit
 URLs, credentials, codes, payloads and exception text. Keep request and
 dependency tracing off. Neither a log entry nor its absence proves delivery.
@@ -157,7 +166,7 @@ format, status, size, SHA-256 and a message/policy fingerprint. Metadata can
 still be personal. The guard inspects the file with an isolated reader. It
 does **not** send the Kit file bytes, extracted text, the body or mailbox credentials.
 
-**What the owner checks.** With [optional Web Push](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md#optional-web-push)
+**What the owner checks.** With [optional Web Push](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#optional-web-push)
 the Kit can send a generic alert to a paired browser for a new request.
 It contains neither the code nor file details. Installing the site and
 enabling alerts are separate choices. Open the notification, sign in if
@@ -205,7 +214,7 @@ handled enrollment call. This is the entire application log message:
 | Either sync | 503 `dependency_error` / `error` | Recognized I/O, database or upstream failure / other failure. A write may have succeeded. |
 | `request` | 400, 413, locally also 405 or 415 `invalid` | Invalid envelope, size, method or media type. |
 
-Match the [Kit events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.0/deploy/README.md#diagnosing-sign-in)
+Match the [Kit events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#diagnosing-sign-in)
 by the random `X-Approval-Diagnostic-Id`, stage and time. Only
 32 lowercase hex characters are accepted; missing or invalid values log as
 `null` without changing authorization or the response. Do not correlate

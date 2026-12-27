@@ -42,7 +42,8 @@ delete, move or mark mail as read.
 **Optional prompt injection detection:** [Horizon](REFERENCE.md#horizon)
 runs locally, inside the guard or in a separate worker. It checks masked
 text, including the subject, preview and body, for instructions aimed at the
-agent. A detection withholds the whole message. If inspection is enabled but
+agent. A detection in the message withholds the whole message. A detection
+in a selected document blocks that file. If inspection is enabled but
 unavailable, the guard withholds the content or rejects the request.
 
 ### Read an invoice without downloading the file
@@ -117,10 +118,10 @@ hotel reservation. With [historical access](REFERENCE.md#historical-access)
 enabled, you can approve **one search and read** without changing that limit.
 This feature is off by default.
 
-**Set up once, before requesting mail.** Open the separate
+**Set up once, before requesting an exception.** Open the separate
 [Agent Approval Kit](REFERENCE.md#owner-site-setup) site
 on a device the agent cannot control. Sign in with the designated Google
-account, create a passkey in the device dialog and let Google confirm it.
+account, create a passkey in the device dialog and sign in again to confirm.
 Wait for the guard to verify and save it. No request, code or mail access is
 needed, and setup does not enable either kind of exception.
 
@@ -145,13 +146,13 @@ needed, and setup does not enable either kind of exception.
    or reusable access token. Other filters, masking, detection and quotas
    still apply. Denial or expiry returns no older mail.
 
-[How the guard and Kit work together: one file, the protocols and enrollment diagnostics](docs/approval.md)
+[How approvals work and how to diagnose a wait](docs/approval.md)
 
 ## Connect a mailbox
 
 Run a [local IMAP container](REFERENCE.md#local-imap) for providers such
-as Seznam, or deploy [Azure Functions](REFERENCE.md#azure-functions) for
-IMAP or Gmail via Azure Connector Gateway.
+as Seznam. On [Azure Functions](REFERENCE.md#azure-functions), use IMAP
+with credentials in Key Vault or Gmail via Azure Connector Gateway.
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**
 An agent with a signed-in webmail browser or the ability to change the guard
