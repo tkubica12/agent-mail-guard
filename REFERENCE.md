@@ -15,7 +15,7 @@ HTTP tracing and IMAP debugging, including at proxies.
 
 The Functions ZIP and Docker images include the Agent Approval Kit consumer
 SDK, not its web service. For builds, source installs and tests, set `KIT_DIR`
-to a trusted, full Git checkout of [Agent Approval Kit v0.2.2](https://github.com/tkubica12/agent-approval-kit/releases/tag/v0.2.2).
+to a trusted, full Git checkout of [Agent Approval Kit v0.2.3](https://github.com/tkubica12/agent-approval-kit/releases/tag/v0.2.3).
 The history must include the [pinned SDK commit](https://github.com/tkubica12/agent-approval-kit/commit/0c517bdfe45f76128465412d964757ea13414c24).
 From the guard root:
 
@@ -836,7 +836,7 @@ Treat deployment packages, storage administration and settings as privileged.
 
 ### Owner site setup
 
-Follow the [Kit v0.2.2 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.2/deploy/README.md)
+Follow the [Kit v0.2.3 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.3/deploy/README.md)
 to run it separately with its own storage and Google OAuth client.
 Keep `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS` off during setup.
 Use a distinct app per guard and one fixed owner per mailbox. Configure
