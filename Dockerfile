@@ -24,4 +24,14 @@ ENV MAIL_CONVERTER_PACKAGES=/opt/reader-packages
 RUN python -m pip install --no-cache-dir --only-binary=:all: --target "$MAIL_CONVERTER_PACKAGES" -r converter/requirements.txt
 USER 10001:10001
 
+FROM base AS mcp
+USER root
+COPY requirements-mcp.txt requirements-horizon.txt .
+RUN python -m pip install --no-cache-dir --only-binary=:all: \
+        -r requirements-local.txt -r requirements-mcp.txt -r requirements-horizon.txt \
+    && python -m pip check
+COPY mcp_server.py .
+USER 10001:10001
+CMD ["python", "mcp_server.py"]
+
 FROM base AS guard

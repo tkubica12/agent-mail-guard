@@ -13,9 +13,19 @@ from guard.approval import enrollment_response, local_token, log_enrollment
 from guard.http import MAX_REQUEST, ROUTES, dispatch
 
 
-def application(token: bytes):
+def validate_token(token: bytes):
     if len(token) < 32 or not token.isascii() or any(b < 33 or b > 126 for b in token):
         raise ValueError("A random ASCII bearer token of at least 32 characters is required")
+
+
+def load_imap_files():
+    for key in ("IMAP_USER", "IMAP_PASSWORD"):
+        if key + "_FILE" in os.environ:
+            os.environ[key] = Path(os.environ[key + "_FILE"]).read_text(encoding="utf-8").rstrip("\r\n")
+
+
+def application(token: bytes):
+    validate_token(token)
     local_id = hashlib.sha256(token).hexdigest()
     site = None
     if os.getenv("MAIL_APPROVAL_SITE_TOKEN_FILE"):
@@ -75,8 +85,6 @@ if __name__ == "__main__":
     approval_log.addHandler(logging.StreamHandler())
     approval_log.propagate = False
     token = Path(os.environ["MAIL_TOKEN_FILE"]).read_bytes().strip()
-    for key in ("IMAP_USER", "IMAP_PASSWORD"):
-        if key + "_FILE" in os.environ:
-            os.environ[key] = Path(os.environ[key + "_FILE"]).read_text(encoding="utf-8").rstrip("\r\n")
+    load_imap_files()
     serve(application(token), host=os.getenv("MAIL_BIND", "127.0.0.1"), port=int(os.getenv("MAIL_PORT", "8080")),
           max_request_body_size=MAX_REQUEST, expose_tracebacks=False, log_socket_errors=False)

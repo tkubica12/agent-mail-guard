@@ -11,7 +11,10 @@ guard/*
 !guard/*.py
 guard/native_reader.py
 !local_server.py
+!mcp_server.py
 !requirements-local.txt
+!requirements-mcp.txt
+!requirements-horizon.txt
 !converter/
 converter/*
 !converter/__init__.py

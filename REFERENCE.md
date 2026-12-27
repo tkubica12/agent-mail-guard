@@ -1,7 +1,7 @@
 # Agent Mail Guard reference
 
 [Overview and demo](README.md) · [Policy](#policy) · [Attachments](#attachments) · [Local IMAP](#local-imap) ·
-[Azure Functions](#azure-functions) · [HTTP API](#http-api) · [MCP](#mcp) ·
+[Azure Functions](#azure-functions) · [HTTP API](#http-api) · [MCP](#mcp) · [MCP image](#portable-mcp-image) ·
 [Sync](#sync) · [Quotas](#quotas) · [Horizon](#horizon) ·
 [Historical access](#historical-access) · [Development](#development)
 
@@ -449,6 +449,59 @@ Recent UIDs per folder are sorted by internal date. Search pages use offsets,
 not snapshots. Attachment filtering happens after pagination. Messages over
 40 MiB are withheld; the 64 MiB page budget can shorten a search.
 
+## Portable MCP image
+
+After [staging the SDK](#build-inputs), use the same IMAP secrets as
+[local Docker](#local-imap) and a private [Horizon](#horizon) directory:
+
+```sh
+docker build --target mcp -t guard-mcp:local .
+docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:8080:8080 -v "$SECRET_DIR:/run/secrets:ro" \
+  -v "$MODEL_DIR:/app/models/horizon:ro" -e MAIL_DETECTOR=embedded \
+  -e MAIL_TOKEN_FILE=/run/secrets/token -e IMAP_USER_FILE=/run/secrets/user \
+  -e IMAP_PASSWORD_FILE=/run/secrets/password -e IMAP_HOST=imap.example.org \
+  guard-mcp:local
+```
+
+Use Streamable HTTP at `http://127.0.0.1:8080/mcp` with the bearer on
+**every** request. Stateless POST, JSON responses, no browser origins,
+GET stream or `/api` routes. Use `mail_policy`, `mail_search`, `mail_sync`
+and, with body access, `mail_read`. Keep the cursor on the client. The
+same image can run the original HTTP host with `python local_server.py`.
+The default Docker build and Functions deployment are unchanged.
+
+For Container Apps or Kubernetes, use port 8080, private ingress with TLS,
+TCP probes and `MAIL_MCP_HOST` set to the exact Host header reaching the
+container (including port if present; default loopback only). Use one
+mailbox per deployment. Choose **one** identity:
+
+- `MAIL_TOKEN_FILE`: one caller and quota bucket; protect the secret mount.
+- Entra: set `MAIL_MCP_TENANT_ID`, `MAIL_MCP_AUDIENCE` (dedicated API
+  client ID) and comma-separated `ALLOWED_CALLER_OBJECT_IDS`. Requires a
+  signed v2 app access token with `idtyp=app`, `MailGuard.Read` app role
+  and an allowed service principal object ID. Forward the token unchanged.
+  Forwarded identity headers and namespace access alone never grant access.
+
+Explicitly select `MAIL_DETECTOR`: `embedded` (runtime included, weights
+**not** shipped), `local` (authenticated loopback worker), or `off` to
+deliberately omit Horizon. [Previews](#attachments) require a separately
+authenticated [isolated broker](#direct-local-reader-and-separate-broker);
+no in-process parser. No enrollment, historical access or original files.
+[Daily quotas](#quotas) require shared private Blob storage, never SQLite.
+Blob, Gmail Gateway and Key Vault require an App Service-compatible identity
+endpoint and header. Missing credentials or failed checks do not release mail.
+
+**[Connector Namespace Hosted MCP](https://learn.microsoft.com/azure/connector-namespace/connector-namespace-hosted-mcp)
+([BYOI preview](https://techcommunity.microsoft.com/blog/integrationsonazureblog/bring-your-own-image-and-azure-cosmos-db-mcp-server-in-connector-namespace-hoste/4574177)):**
+candidate image, not a verified Azure deployment. The namespace handles
+[inbound Entra and downstream identity](https://learn.microsoft.com/azure/connector-namespace/hosted-mcp-dev-guide).
+Confirm registry support (direct GHCR vs a private ACR copy), `/mcp` and
+port routing, Host and verifiable bearer delivery, identity endpoint,
+secret/model mounts and egress before connecting a mailbox. Do not assume
+arbitrary callback routes or persistent disks.
+
 ## Azure Functions
 
 The [Bicep template](deploy/main.bicep) targets Linux Flex Consumption,
@@ -664,7 +717,7 @@ and SHA-256 before parsing, downloads nothing and runs no model repository code.
 | `MAIL_DETECTOR` on the guard | Behavior |
 |---|---|
 | Unset | `embedded` in both `--horizon` builds; `off` in source and builds without `--horizon` |
-| `embedded` | In-process, using the private Functions build |
+| `embedded` | In-process, using the private Functions build or mounted assets in the MCP image |
 | `local` | Separate authenticated worker on loopback |
 | `off` | Explicitly skip the model, never the mandatory rules |
 

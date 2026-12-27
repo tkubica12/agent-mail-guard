@@ -151,7 +151,9 @@ needed, and setup does not enable either kind of exception.
 
 Run a [local IMAP container](REFERENCE.md#local-imap) for providers such
 as Seznam, or deploy [Azure Functions](REFERENCE.md#azure-functions) for
-IMAP or Gmail via Azure Connector Gateway.
+IMAP or Gmail via Azure Connector Gateway. The experimental
+[Streamable HTTP image](REFERENCE.md#portable-mcp-image) serves MCP directly
+on Docker, Container Apps or Kubernetes, without approval tools.
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**
 An agent with a signed-in webmail browser or the ability to change the guard
