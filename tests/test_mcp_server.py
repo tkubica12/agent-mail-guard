@@ -26,6 +26,7 @@ from mcp.client.streamable_http import streamable_http_client
 import mcp_server
 from guard.azure import open_request
 from guard.http import MAX_REQUEST
+from guard.imap import ImapBackend
 from guard.model import Attachment, Message, SearchPage, SyncPage
 from guard.quota import SQLiteStore
 
@@ -50,8 +51,10 @@ class Hosted(unittest.TestCase):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "token"
         self.token = secrets.token_urlsafe()
         path.write_text(self.token)
-        self.env = self.enterContext(patch.dict(os.environ, dict(
-            MAIL_BACKEND="imap", MAIL_TOKEN_FILE=str(path), MAIL_DETECTOR="off", MAIL_MAX_RESULTS="2"), clear=True))
+        env = dict(MAIL_BACKEND="imap", MAIL_TOKEN_FILE=str(path), MAIL_DETECTOR="off", MAIL_MAX_RESULTS="2")
+        if os.name == "nt":
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Windows TLS initialization
+        self.env = self.enterContext(patch.dict(os.environ, env, clear=True))
         self.provider = self.enterContext(patch("guard.imap.ImapBackend", return_value=Synthetic()))
 
     def start(self):
@@ -183,13 +186,10 @@ class Hosted(unittest.TestCase):
         with self.assertLogs(level="ERROR"):
             self.assertEqual(self.call("read", message_id="order")["security_category"], "detector_unavailable")
 
-    def test_signed_identity_is_request_local_and_storage_failure_stops_mail(self):
+    def signed_identity(self):
         del self.env["MAIL_TOKEN_FILE"]
-        tenant, audience, first, second = (str(uuid4()) for _ in range(4))
-        self.env.update(MAIL_MCP_TENANT_ID=tenant, MAIL_MCP_AUDIENCE=audience,
-                        ALLOWED_CALLER_OBJECT_IDS=first + "," + second, MAIL_DAILY_OPERATIONS="2",
-                        MAIL_MAILBOX_ID="example", MAIL_QUOTA_BLOB_URL="https://example.blob.core.windows.net/quota",
-                        IDENTITY_ENDPOINT="unused", IDENTITY_HEADER="unused")
+        tenant, audience, first = (str(uuid4()) for _ in range(3))
+        self.env.update(MAIL_MCP_TENANT_ID=tenant, MAIL_MCP_AUDIENCE=audience, ALLOWED_CALLER_OBJECT_IDS=first)
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         public = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
         self.enterContext(patch("jwt.PyJWKClient.fetch_data", return_value={"keys": [dict(public, kid="test")]}))
@@ -200,9 +200,69 @@ class Hosted(unittest.TestCase):
         def signed(**changes):
             return jwt.encode({**claims, **changes}, key, algorithm="RS256", headers={"kid": "test"})
 
+        return signed, claims
+
+    def test_hosted_trial_requires_signed_platform_identity_and_exact_sandbox_host(self):
+        signed, claims = self.signed_identity()
+        del claims["roles"]
+        claims["azp"] = str(uuid4())
+        self.env.update(MAIL_MCP_HOSTED_TRIAL_APP_ID=claims["azp"], MAIL_ACCESS="metadata",
+                        ADC_SANDBOX_ID=str(uuid4()), ADC_PROXY_DNS_SUFFIX="swedencentral.adcproxy.io")
+        host = f"{self.env['ADC_SANDBOX_ID']}--8080.swedencentral.adcproxy.io"
+
+        self.provider.return_value = ImapBackend()
+        self.start()
+        self.post("tools/list", Host=host, token="", status=401, **{"X-MS-CLIENT-PRINCIPAL": "ignored"})
+        for changes in (dict(oid=str(uuid4())), dict(azp=str(uuid4()), roles=["MailGuard.Read"]),
+                        dict(aud=str(uuid4())), dict(tid=str(uuid4())), dict(iss="other"),
+                        dict(idtyp="user"), dict(scp="delegated"), dict(exp=0)):
+            self.post("tools/list", Host=host, token=signed(**changes), status=401)
+        other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.post("tools/list", Host=host, token=jwt.encode(claims, other, algorithm="RS256", headers={"kid": "test"}),
+                  status=401)
+        self.post("tools/list", Host=f"{uuid4()}--8080.swedencentral.adcproxy.io", token=signed(), status=421)
+        hello = self.post("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                                             clientInfo=dict(name="trial", version="1")), Host=host, token=signed())
+        self.assertIn("tools", hello["capabilities"])
+        tools = self.post("tools/list", Host=host, token=signed())["tools"]
+        self.assertEqual({t["name"] for t in tools}, {"mail_policy", "mail_search", "mail_sync"})
+        policy = self.post("tools/call", dict(name="mail_policy", arguments={}), Host=host, token=signed())
+        self.assertEqual(json.loads(policy["content"][0]["text"])["access"], "metadata")
+        self.provider.assert_not_called()
+        with patch("guard.imap.ReadOnlyIMAP") as connect, self.assertLogs(level="ERROR"):
+            result = self.post("tools/call", dict(name="mail_search", arguments={"max_results": 1}),
+                               Host=host, token=signed())
+        connect.assert_not_called()
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"], "Mail service unavailable.")
+
+    def test_hosted_trial_rejects_mail_credentials_and_ambiguous_settings(self):
+        self.signed_identity()
+        self.env.update(MAIL_MCP_HOSTED_TRIAL_APP_ID=str(uuid4()), MAIL_ACCESS="metadata",
+                        ADC_SANDBOX_ID=str(uuid4()), ADC_PROXY_DNS_SUFFIX="westus2.adcproxy.io")
+        mcp_server.application()
+        for settings in (dict(MAIL_TOKEN_FILE="unused"), dict(MAIL_BACKEND="gmail"), dict(MAIL_ACCESS="read"),
+                         dict(IMAP_PASSWORD_FILE="unused"), dict(IMAP_USER="unused"), dict(KEY_VAULT_URI="unused"),
+                         dict(MAIL_MCP_HOST="localhost"), dict(ADC_SANDBOX_ID="bad:*"),
+                         dict(ADC_PROXY_DNS_SUFFIX="westus2.adcproxy.io.evil.example"), dict(MAIL_DAILY_OPERATIONS="2"),
+                         dict(ALLOWED_CALLER_OBJECT_IDS=f"{uuid4()},{uuid4()}"), dict(MAIL_MCP_HOSTED_TRIAL_APP_ID="")):
+            with self.subTest(settings=settings), patch.dict(self.env, settings), self.assertRaises(ValueError):
+                mcp_server.application()
+        for name in ("ADC_SANDBOX_ID", "ADC_PROXY_DNS_SUFFIX"):
+            with self.subTest(missing=name), patch.dict(self.env), self.assertRaises(KeyError):
+                del self.env[name]
+                mcp_server.application()
+
+    def test_signed_identity_is_request_local_and_storage_failure_stops_mail(self):
+        signed, claims = self.signed_identity()
+        first, second = claims["oid"], str(uuid4())
+        self.env.update(ALLOWED_CALLER_OBJECT_IDS=first + "," + second, MAIL_DAILY_OPERATIONS="2",
+                        MAIL_MAILBOX_ID="example", MAIL_QUOTA_BLOB_URL="https://example.blob.core.windows.net/quota",
+                        IDENTITY_ENDPOINT="unused", IDENTITY_HEADER="unused")
+
         self.start()
         for changes in (dict(aud=str(uuid4())), dict(oid=str(uuid4())), dict(roles=[]), dict(idtyp="user"),
-                        dict(iss="other"), dict(tid=str(uuid4())), dict(exp=now - 1)):
+                        dict(iss="other"), dict(tid=str(uuid4())), dict(exp=0)):
             self.post("tools/list", token=signed(**changes), status=401)
         other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.post("tools/list", token=jwt.encode(claims, other, algorithm="RS256", headers={"kid": "test"}), status=401)
