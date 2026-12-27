@@ -13,10 +13,11 @@ HTTP tracing and IMAP debugging, including at proxies.
 
 ## Build inputs
 
-The Functions ZIP and Docker images include the consumer SDK from
-[Agent Approval Kit v0.1.0](https://github.com/tkubica12/agent-approval-kit/releases/tag/v0.1.0),
-not its web service. Before building or running a host from source, set
-`KIT_DIR` to a trusted local Git checkout of that release. From the guard root:
+The Functions ZIP and Docker images include the Agent Approval Kit consumer
+SDK, not its web service. For builds, source installs and tests, set `KIT_DIR`
+to a trusted, full Git checkout of [Agent Approval Kit v0.2.2](https://github.com/tkubica12/agent-approval-kit/releases/tag/v0.2.2).
+The history must include the [pinned SDK commit](https://github.com/tkubica12/agent-approval-kit/commit/0c517bdfe45f76128465412d964757ea13414c24).
+From the guard root:
 
 ```sh
 python deploy/kit.py "$KIT_DIR"
@@ -156,10 +157,11 @@ configured detector before truncation. `status: "ok"` includes `name` and
   response includes `member` alongside the outer name. No nested archives,
   original ZIPs or original members. Names are never extraction paths.
 
-`max_chars` limits Markdown or the approximate JSON size of complete table
-rows; check `truncated`. `limit`, `invalid`, `unsupported`, `no_text`,
-`encrypted` and `withheld` never fall back to bytes. Withheld content has a
-`security_category`. Unknown IDs, malformed responses, transport or isolation
+`max_chars` limits Markdown or the approximate JSON size of complete rows
+or individual `cells`; check `truncated`. `empty`, `limit`, `invalid`,
+`unsupported`, `no_text`, `encrypted` and `withheld` never fall back to
+bytes. Withheld content has a `security_category`. Unknown IDs, malformed
+responses, transport or isolation
 failures fail the request. No OCR, image previews, embedded emails, macros,
 external resource fetches or antivirus checks. Extraction is not a visual
 renderer: it can lose layout, hidden or overlapping content can be misread,
@@ -168,10 +170,10 @@ and some valid files (including Office external relationships) are rejected.
 **Several files:** with `access: "read"` and `attachment_previews: true`,
 look for `attachment_preview_batch` in `/api/policy`. It contains
 `max_files: 5`, `max_chars` (the configured `MAIL_MAX_CHARS`) and
-`max_bytes: 1048576`. If absent, use only the single-file interface when
-enabled. Send `POST /api/attachment_previews` with one `message_id` and
-**1–5 distinct** `attachment_ids` (each 64 lowercase hexadecimal characters)
-from the same `read`. No wildcard, `all`, `member_id` or original-file fields.
+`max_bytes: 1048576`. When advertised, send `POST /api/attachment_previews`
+with one `message_id` and **1–5 distinct** `attachment_ids` (each 64 lowercase
+hexadecimal characters) from the same `read`. No wildcard, `all`, `member_id`
+or original-file fields.
 For example, using values from a successful read:
 
 ```python
@@ -197,10 +199,10 @@ integer from 1 to the advertised maximum. The default is the smaller of
 20,000 and that maximum. Divide by the number of requested IDs, rounding
 down, with no redistribution: the example gives each file 6,000 characters.
 The share covers Markdown, JSON characters of `sheets` with Unicode unescaped,
-or the sum of member name lengths. A zero share or no complete row that fits
-gives `limit`. Screening, including the configured detector, precedes
-shortening. Pickup values recognized across successfully extracted selections
-can mask repeats in another result. If a tracking reference may also grant
+or the sum of member name lengths. A zero share or a sheet budget too small
+for even one row or cell gives `limit`. Screening, including the configured
+detector, precedes shortening. Pickup values recognized in one selected
+document can mask repeats in another. If a tracking reference may also grant
 pickup, the guard withholds all extracted items in the batch. Unselected
 documents are not inspected.
 
@@ -220,8 +222,8 @@ the provider to the guard. Each batch rechecks the message once, including
 the full body, available alternatives and all attachment names. The guard
 does not cache files between calls.
 
-- **Gmail via Connector Gateway:** search does not request file contents.
-  The existing two tools cannot fetch individual attachments. An inventory
+- **Gmail via Connector Gateway:** `gmail_SearchEmails` does not request file
+  contents. The guard cannot fetch individual attachments. An inventory
   read and a later batch each use one `gmail_GetEmail` with
   `includeAttachments: true` (apart from transport retries). The guard may
   receive all files each time, but converts only the selected ones.
@@ -378,7 +380,8 @@ The broker listens at `127.0.0.1:8093/convert` and authenticates a separate
 bearer token. For remote access use a protected HTTPS gateway, restrict it to
 the guard, disable body logging, caching and disk buffering, cap inputs and
 concurrency, and deny all unnecessary egress. On the guard set
-`MAIL_CONVERTER_URL` to the full HTTPS URL ending in `/convert` and either:
+`MAIL_CONVERTER_URL` to an HTTPS URL with the exact path `/convert`, no
+query or fragment, and set either:
 
 - `MAIL_CONVERTER_RESOURCE`: the Entra resource URI. The gateway must verify
   tenant, audience and the guard's specific managed identity, then replace
@@ -636,7 +639,7 @@ Local clients share a single bucket even after token rotation.
 Valid request shapes reserve an operation before provider access, including
 failed attempts. Before release, the guard charges the summary count (including
 withheld rows), one message per read or attachment response, and uncompressed
-JSON bytes including base64. **Batch previews** reserve one operation **and
+JSON bytes including base64. **Batch previews** reserve **one operation and
 one message per requested ID** together before provider access, even for
 unavailable or withheld items. The final serialized JSON bytes are charged
 once before releasing any result. File preparation and collection each count as
@@ -675,10 +678,11 @@ and SHA-256 before parsing, downloads nothing and runs no model repository code.
 | `off` | Explicitly skip the model, never the mandatory rules |
 
 Empty or unknown values reject mail requests. There is no fallback. A detection
-withholds the message, preview and files (`document_attack`). An unavailable
-detector withholds content (`detector_unavailable`) or fails the request;
-sync returns no checkpoint on failure. A negative result is not permission to
-follow instructions.
+in the message withholds its text and files (`document_attack`). A detection
+during document inspection blocks that file's preview and original, not the
+other files in a batch. An unavailable detector withholds content
+(`detector_unavailable`) or fails the request; sync returns no checkpoint
+on failure. A negative result is not permission to follow instructions.
 
 The model sees masked headers, contact details, labels, generated links,
 previews, full text including removed history and available filenames/types.
@@ -731,14 +735,15 @@ The guard itself [verifies each approval](#decision-verification).
 ### Request and review
 
 1. Read `/api/policy`. `exceptions` gives `enabled`, `max_days`, `max_results`,
-   `max_chars` and `subject_filter`. With `MAIL_EXCEPTIONS=true`, oversized
-   requests, disabled operations, restricted reads and recognized out-of-window
-   date predicates return `422`, never an automatic request or notification.
-   Age-limited searches include `scope_note`. Date syntax checks are hints;
-   the guard checks every result. With the feature off both exception routes
-   return `404`.
+   `max_chars` and `subject_filter`. With `MAIL_EXCEPTIONS=true`, out-of-range
+   page and body limits, disabled inventory, restricted reads and recognized
+   out-of-window date predicates return `422`. [Batch previews](#selective-previews)
+   return `400` for invalid budgets. No policy error creates a request or
+   notification. Age-limited searches include `scope_note`. Date syntax checks
+   are hints; the guard checks every result. With the switch off both
+   exception routes return `404`.
 2. Only on explicit user request, send `/api/prepare_exception` a body such as
-   `{"start_date":"2023-05-01","end_date":"2023-05-12","subject":"Workshop","max_results":3}`.
+   `{"start_date":"2023-05-01","end_date":"2023-06-01","subject":"Booking","max_results":3}`.
    Use full UTC days from 1971, start inclusive and **end exclusive**, entirely
    older than the normal window. The subject is a literal case-insensitive
    substring, not a body search or provider query. Use 2–80 letters or digits
@@ -815,13 +820,12 @@ Kit call or rewriting the approval record. Reserving an active poll and
 consuming a grant still require acknowledged writes.
 The guard can recover once from a dropped connection or timeout before
 the task GET response. Before the final evaluation POST it conditionally
-extends the same poll's reservation and reuses its connection when the
-service and credential still match. The POST is never retried.
-The pinned SDK still owns the claim, evaluation body,
-verification and consumption. Never retry the whole operation to recover
-a lost result.
-For active features `/api/policy` checks local settings, not enrollment or
-network reachability. Missing required settings return `503`.
+extends the same poll's reservation and reuses its connection within
+30 seconds if the service and credential match. The POST is never retried.
+Never retry the whole operation to recover a lost result.
+For enabled approvals, `/api/policy` checks the guard's approval client
+settings and returns `503` if required values are missing. It does not
+verify enrollment, converter readiness or network reachability.
 
 **Trust limits.** Whoever controls the designated Google account at first
 enrollment can register. Protect both deployments: the passkey signs a
@@ -833,12 +837,8 @@ Treat deployment packages, storage administration and settings as privileged.
 ### Owner site setup
 
 Follow the [Kit v0.2.2 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.2/deploy/README.md)
-to run it separately with its own storage and Google OAuth client. Its SDK
-is identical to the [pinned build input](#build-inputs). Prefer v0.2.2
-for read-only status lookups and final evaluation. The v0.2.0 service
-also supports notifications; v0.1.0 works with manual codes, without
-diagnostic IDs. Keep `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS`
-off during setup.
+to run it separately with its own storage and Google OAuth client.
+Keep `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS` off during setup.
 Use a distinct app per guard and one fixed owner per mailbox. Configure
 these values on the guard to match the Kit registry:
 
@@ -883,9 +883,10 @@ these bindings.
 **Local Docker**
 
 Keep the two databases and the agent's token separate. Mount a persistent
-guard-only directory for `MAIL_APPROVAL_TRUST_DB` (SQLite file). Use a private
-shared network namespace: start the guard with `--name guard`, `-e MAIL_PORT=8081`
-and loopback mappings `-p 127.0.0.1:8081:8081 -p 127.0.0.1:8080:8080`.
+guard-only directory writable by UID 10001 for `MAIL_APPROVAL_TRUST_DB`
+(SQLite file). Use a private shared network namespace. Add
+`--name guard -e MAIL_PORT=8081 -p 127.0.0.1:8081:8081` to the
+[local IMAP command](#local-imap), keeping `-p 127.0.0.1:8080:8080` for the Kit.
 Use `--network container:guard` for the Kit, without additional port mappings
 or any guard volumes. Route HTTPS to the Kit on port 8080 only. Point the
 local mail client at port 8081. Never proxy the enrollment route.
@@ -909,18 +910,18 @@ site reports an error, check [enrollment diagnostics](docs/approval.md#enrollmen
 before assuming that the guard did not save the key.
 
 **Enable separately.** For history set `historicalAccess=true`
-(`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays`. `exceptionMaxDays`
-(`MAIL_EXCEPTION_MAX_DAYS`) defaults to 31 (1–366); `exceptionMaxResults`
-(`MAIL_EXCEPTION_MAX_RESULTS`) defaults to 10 (1–100, capped by
-`MAIL_MAX_RESULTS`). Each body is capped at the smaller of 20,000 and
+(`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays` (`MAIL_MAX_AGE_DAYS`).
+`exceptionMaxDays` (`MAIL_EXCEPTION_MAX_DAYS`) defaults to 31 (1–366);
+`exceptionMaxResults` (`MAIL_EXCEPTION_MAX_RESULTS`) defaults to 10
+(1–100, capped by `MAIL_MAX_RESULTS`). Each body is capped at the smaller of 20,000 and
 `MAIL_MAX_CHARS`. Originals require `attachmentOriginals=true`
 (`MAIL_ATTACHMENT_ORIGINALS=true`) and a configured converter. Disabling
 either switch stops its retrievals without replacing the pinned key.
 
 ## Development
 
-From the repository root, use Python 3.12, a virtual environment and your
-approved package index:
+Set `KIT_DIR` as in [Build inputs](#build-inputs). From the repository root,
+use Python 3.12, a virtual environment and your approved package index:
 
 ```sh
 python -m venv .venv
@@ -932,10 +933,9 @@ PYTHONPATH="$KIT_DIR" python -m unittest discover -s tests -v
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
-Use Kit v0.2.2 to exercise read-only status lookups and Web Push for a
-historical request. The suite mocks notification delivery and checks code
-comparison and passkey verification. It skips the read-only check on v0.2.0
-and both cases on v0.1.0. Polling fault tests use only local peers.
+The suite exercises read-only status lookups, mocks Web Push delivery and
+checks code comparison and passkey verification. Polling fault tests use
+only local peers.
 For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
 to the dedicated absolute [reader dependency directory](#converter-host)
 and run the suite as an unprivileged user. It exercises all five formats
