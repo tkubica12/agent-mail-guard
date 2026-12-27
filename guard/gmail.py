@@ -42,11 +42,12 @@ def _response(response, request_id):
 
 
 class GatewayClient:
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, allow_retries: bool = True):
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.fragment:
             raise ValueError("Invalid gateway endpoint")
         self.url = url
+        self.allow_retries = allow_retries
         self.session = None
         self.sequence = 0
         self.initialized = False
@@ -76,8 +77,8 @@ class GatewayClient:
     def call(self, name: str, arguments: dict) -> dict:
         if name not in {"gmail_SearchEmails", "gmail_GetEmail"}:
             raise ValueError("Unsupported tool")
-        waits = iter((2, 5, 10))
-        retried = False
+        waits = iter((2, 5, 10) if self.allow_retries else ())
+        can_restart = self.allow_retries
         while True:
             try:
                 if not self.initialized:
@@ -93,9 +94,9 @@ class GatewayClient:
                     if delay is not None:
                         time.sleep(delay)
                         continue
-                if retried or isinstance(exc, HTTPError) and exc.code not in (404, 502, 503, 504):
+                if not can_restart or isinstance(exc, HTTPError) and exc.code not in (404, 502, 503, 504):
                     raise RuntimeError("Gateway unavailable") from None
-                retried, self.initialized = True, False
+                can_restart, self.initialized = False, False
                 continue
             text = "".join(part.get("text", "") for part in result.get("content", []))
             if result.get("isError"):
@@ -140,8 +141,8 @@ def _message(data: dict, with_attachments: bool = False) -> Message:
 
 
 class GmailBackend:
-    def __init__(self, url: str | None = None):
-        self.client = GatewayClient(url or os.environ["GMAIL_GATEWAY_MCP_URL"])
+    def __init__(self, url: str | None = None, *, allow_retries: bool = True):
+        self.client = GatewayClient(url or os.environ["GMAIL_GATEWAY_MCP_URL"], allow_retries=allow_retries)
 
     @staticmethod
     def original_url(msg: Message) -> str | None:

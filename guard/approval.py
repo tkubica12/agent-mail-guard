@@ -8,11 +8,13 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager, nullcontext
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
+from ssl import SSLEOFError, SSLZeroReturnError
 from urllib.error import HTTPError, URLError
 
 from approval_kit import Busy, Client, SlowDown, Trust, Unavailable
+from approval_kit.client import EVALUATE
 from approval_kit.proof import require
 
 from . import poll
@@ -26,6 +28,10 @@ LOGGER = logging.getLogger(__name__)
 
 class NotConfigured(ValueError):
     """Approval configuration is missing or invalid."""
+
+
+class ReevaluationUnavailable(Unavailable):
+    """The final exchange failed before this claim could verify or consume."""
 
 
 def _emit(event):
@@ -63,7 +69,9 @@ class Collection:
     """Request-local deadline and timing for one status call."""
 
     def __init__(self):
-        self.deadline = None
+        self.deadline = self.reserved_until = None
+        self.lease = None
+        self.reevaluate_phase = self.reevaluate_reused = None
         self.started = time.monotonic_ns()
         self.elapsed = dict.fromkeys(("quota", "store", "identity", "poll", "reevaluate"))
         self.stage = "request"
@@ -103,6 +111,7 @@ class Collection:
                    attempts=len(self.attempts), reused=reused,
                    first_phase=first_phase, first_outcome=first_outcome, first_ms=first_ms,
                    retry_phase=retry_phase, retry_outcome=retry_outcome, retry_ms=retry_ms,
+                   reevaluate_phase=self.reevaluate_phase, reevaluate_reused=self.reevaluate_reused,
                    recovered=retry_outcome == "ok" and code == 200 and outcome != "error",
                    duration_ms=(time.monotonic_ns() - self.started) // 1_000_000, **timings))
 
@@ -126,6 +135,7 @@ class _ClaimStore:
                 # The SDK returns no expiry for pending. Check the local deadline
                 # again at release, after the round trip and final quota charge.
                 self.collection.deadline = item["expires"]
+                self.collection.reserved_until = min(item["expires"], item["next_poll"])
             elif item["status"] not in ("denied", "expired", "consumed"):
                 raise Unavailable()
             elif not reserve:
@@ -134,39 +144,46 @@ class _ClaimStore:
 
 
 class _StatusClient(Client):
-    def _read(self, path):
+    def claim(self, caller, request_id, *, operation, purpose):
+        try:
+            return super().claim(caller, request_id, operation=operation, purpose=purpose)
+        finally:
+            poll.release(self.trust.store.collection)
+
+    def _call(self, path, body=None, *, key=None):
+        # The SDK constructs the evaluation and verifies its proof. Only the
+        # transport for the two exchanges inside a claim is different.
         collection = self.trust.store.collection
-        with collection.measure("poll"):
-            require(collection.deadline is not None)
-            end = min(collection.started / 1_000_000_000 + poll.BUDGET,
-                      time.monotonic() + (collection.deadline - time.time()))
+        posting = body is not None
+        expires = collection.reserved_until if posting else collection.deadline
+        require(key is None and expires is not None)
+        if posting:
+            require(path == EVALUATE and time.time() < expires)
+            collection.kit_http_status = None
+        with collection.measure("reevaluate" if posting else "poll"):
+            start = time.monotonic() if posting else collection.started / 1_000_000_000
+            end = min(start + poll.BUDGET, time.monotonic() + (expires - time.time()))
             token = self.token(end) if callable(self.token) else self.token
             try:
-                reply = poll.read(self.base, path, token, end, collection)
+                if posting:
+                    reply = poll.reevaluate(self.base, token, body, end, collection)
+                else:
+                    reply = poll.read(self.base, path, token, end, collection)
             except HTTPError as exc:
+                if posting and exc.code in (500, 502, 503, 504):
+                    raise ReevaluationUnavailable() from None
                 if exc.code == 429:
                     raise SlowDown() from None
                 if exc.code == 409:
                     raise Busy() from None
                 raise Unavailable() from None
-            except (OSError, HTTPException, ValueError):
+            except (OSError, HTTPException, ValueError) as exc:
+                if posting and isinstance(exc, (TimeoutError, ConnectionError, IncompleteRead,
+                                                SSLEOFError, SSLZeroReturnError)):
+                    raise ReevaluationUnavailable() from None
                 raise Unavailable() from None
         collection.kit_http_status = 200
-        collection.stage = "check"
-        return reply
-
-    def _call(self, path, body=None, *, key=None):
-        # Only replace the task GET. The SDK still owns claim, proof and every POST.
-        if body is None:
-            require(key is None)
-            return self._read(path)
-        collection = self.trust.store.collection
-        require(time.time() < collection.deadline)
-        collection.kit_http_status = None
-        with collection.measure("reevaluate"):
-            reply = super()._call(path, body, key=key)
-        collection.kit_http_status = 200
-        collection.stage = "verify"
+        collection.stage = "verify" if posting else "check"
         return reply
 
 

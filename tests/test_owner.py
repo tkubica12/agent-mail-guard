@@ -19,15 +19,18 @@ from urllib.parse import parse_qs, urlsplit
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from flask import request
 from kit import create_app
 from kit.store import State
 from waitress import create_server
 
 import local_server
 from approval_kit import SlowDown
+from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import encode, fetch
 from authenticator import GOOGLE, TestKey, sha
 from guard import poll
+from guard.approval import client
 from guard.model import Attachment, Message
 from guard.quota import configured_quota
 from guard.service import Guard, Policy
@@ -58,7 +61,7 @@ class Owner(unittest.TestCase):
         self.env = self.enterContext(patch.dict(os.environ, env, clear=True))
         self.enterContext(google())
         self.provider = fixture()
-        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(self.provider, Policy.from_env())))
+        self.enterContext(patch("guard.http.configured", side_effect=lambda **_: Guard(self.provider, Policy.from_env())))
         token = secrets.token_urlsafe()
         self.path = Path(self.tmp) / "bearer"
         self.path.write_text(token, encoding="ascii")
@@ -243,6 +246,57 @@ class Owner(unittest.TestCase):
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
             yield session
+
+    def test_lost_final_decision_stops_stdio_without_consumption_or_another_post(self):
+        self.start_kit()
+        decided, release = threading.Event(), threading.Event()
+        exchanges = []
+
+        @self.browser.application.after_request
+        def hold_decision(response):
+            if request.path.startswith(REQUESTS + "/"):
+                exchanges.append(("GET", request.environ["REMOTE_PORT"]))
+            elif request.path == EVALUATE and response.json.get("decision") is True:
+                exchanges.append(("POST", request.environ["REMOTE_PORT"]))
+                decided.set()
+                release.wait(10)
+            return response
+
+        self.enroll()
+        item = self.call("prepare_exception", **REQUEST)
+        key = dict(request_id=item["request_id"])
+        challenge = options(self.form("/review", code=item["user_code"]))["challenge"]
+        self.assertEqual(self.form("/approve", challenge=challenge, credential=self.key.response(challenge)).status_code, 200)
+        api = client(azure=False)
+        snapshot = api.trust.store.read(api.key)["evaluation"]
+
+        async def exercise():
+            async with self.stdio() as session:
+                pending = asyncio.create_task(session.call_tool("mail_exception_status", key))
+                try:
+                    self.assertTrue(await asyncio.to_thread(decided.wait, 5))
+                    self.assertRaises(SlowDown, self.call, "exception_status", **key)
+                    return await pending
+                finally:
+                    release.set()
+
+        with self.assertLogs("guard.approval") as logs:
+            result = asyncio.run(asyncio.wait_for(exercise(), timeout=30))
+        self.assertTrue(result.is_error)
+        self.assertIn("approval_reevaluation_unavailable:", result.content[0].text)
+        self.assertIn("Stop polling. Do not retry automatically or prepare again.", result.content[0].text)
+        lookup, evaluation = exchanges
+        self.assertEqual((lookup[0], evaluation[0]), ("GET", "POST"))
+        self.assertEqual(lookup[1], evaluation[1])
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertCountEqual([e["http_status"] for e in events], [429, 503])
+        timeout, = [e for e in events if e["http_status"] == 503]
+        self.assertEqual((timeout["stage"], timeout["outcome"], timeout["kit_http_status"]), ("reevaluate", "timeout", None))
+        self.assertEqual((timeout["reevaluate_phase"], timeout["reevaluate_reused"]), ("headers", True))
+        for value in (item["request_id"], item["user_code"], REQUEST["subject"], self.path.read_text("ascii")):
+            self.assertNotIn(value, str((logs.output, result.content)))
+        self.assertEqual(api.trust.store.read(api.key)["evaluation"], snapshot)
+        self.assertFalse(self.provider.calls)
 
     def test_stdio_file_preview_and_one_verified_original(self):
         self.start_kit()

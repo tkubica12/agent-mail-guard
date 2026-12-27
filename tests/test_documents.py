@@ -410,7 +410,7 @@ class Original(unittest.TestCase):
         self.env.update(MAIL_MAX_AGE_DAYS="0", MAIL_EXCEPTIONS="false", MAIL_ATTACHMENT_ORIGINALS="true")
         self.g = sample_guard(("same.csv", CSV), ("same.csv", b"other,private\nitem,2"))
         self.detector = None
-        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(
+        self.enterContext(patch("guard.http.configured", side_effect=lambda **_: Guard(
             self.g.provider, Policy.from_env(), self.detector)))
         self.convert = self.enterContext(patch("guard.documents.convert", side_effect=parsed))
         self.msg = self.g.provider.messages["test"]
@@ -444,6 +444,16 @@ class Original(unittest.TestCase):
         self.assertEqual(base64.b64decode(response["attachment"]["content_base64"]), CSV)
         self.assertEqual(self.g.provider.calls, [("test", True)])
         self.assertNotIn("private", str(response))
+
+    def test_lost_evaluation_never_refetches_or_releases_the_original(self):
+        key = self.approve()
+        self.g.provider.calls.clear()
+        self.convert.reset_mock()
+        self.kit.lose_evaluation(ConnectionResetError("private"))
+        self.assertEqual(post("attachment_status", **key), (503, {"error": "approval_reevaluation_unavailable"}))
+        self.assertEqual(self.kit.fetch.call_count, 2)
+        self.assertFalse(self.g.provider.calls)
+        self.convert.assert_not_called()
 
     def test_file_and_history_consent_cannot_cross_routes(self):
         self.env.update(MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true")

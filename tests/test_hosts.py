@@ -228,6 +228,41 @@ class Hosts(unittest.TestCase):
         with patch.object(mail_reader, "_call", return_value={}):
             self.assertRaises(mail_reader.ToolError, mail_reader.register)
 
+    def test_mcp_recognizes_only_the_exact_guard_status_error(self):
+        url = "https://guard.example.org"
+        marker = "approval_reevaluation_unavailable"
+        body = json.dumps({"error": marker}).encode()
+        with patch.dict(os.environ, {"MAIL_GUARD_URL": url}, clear=True):
+            for operation, code, raw, match in (
+                ("exception_status", 503, body, True), ("attachment_status", 503, body, True),
+                ("prepare_exception", 503, body, False), ("prepare_attachment", 503, body, False),
+                ("exception_status", 404, body, False), ("exception_status", 502, body, False),
+                ("exception_status", 503, b'{"error":"private"}', False),
+                ("exception_status", 503, b'{"error":"private",' + body[1:], False),
+                ("exception_status", 503, b'{"extra":"private",' + body[1:], False),
+                ("exception_status", 503, body.ljust(257), False), ("exception_status", 503, body[:-1], False),
+            ):
+                error = HTTPError(url + "/api/" + operation, code, "private", {}, io.BytesIO(raw))
+                with self.subTest(operation=operation, code=code, raw=raw), \
+                        patch.object(mail_reader, "open_request", side_effect=error) as send, \
+                        self.assertRaises(mail_reader.ToolError) as raised:
+                    mail_reader._call(operation, {})
+                send.assert_called_once()
+                self.assertEqual(str(raised.exception).startswith(marker + ":"), match)
+                self.assertNotIn("private", str(raised.exception))
+            short = HTTPError(url, 503, "private", {"Content-Length": "256"}, io.BytesIO(body))
+            with patch.object(mail_reader, "open_request", side_effect=short), \
+                    self.assertRaises(mail_reader.ToolError) as raised:
+                mail_reader._call("exception_status", {})
+            self.assertNotIn(marker, str(raised.exception))
+            os.environ["MAIL_GUARD_RESOURCE"] = "guard"
+            error = HTTPError(url, 503, "private", {}, io.BytesIO(body))
+            with patch.object(mail_reader, "managed_identity_token", side_effect=error), \
+                    patch.object(mail_reader, "open_request") as send, self.assertRaises(mail_reader.ToolError) as raised:
+                mail_reader._call("exception_status", {})
+            send.assert_not_called()
+            self.assertNotIn(marker, str(raised.exception))
+
     def test_no_file_tools_from_disabled_or_inventory_only_policy(self):
         for inventory in (False, True):
             policy = dict(access="read", attachments=inventory, attachment_previews=False, attachment_originals=False)

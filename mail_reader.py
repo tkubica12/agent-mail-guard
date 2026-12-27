@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from http.client import HTTPException
 from pathlib import Path
 from typing import Annotated
 from urllib.error import HTTPError, URLError
@@ -45,9 +46,25 @@ REVIEW = ("Display user_code and the fixed verification_uri. On a separate trust
           "can open an optional Kit notification and compare codes after sign-in without retyping, "
           "or enter the code at the bookmarked site. They must check the exact operation before "
           "confirming with a passkey. Never sign in or approve for them.")
+REEVALUATION_UNAVAILABLE = "approval_reevaluation_unavailable"
+
+
+def _reevaluation_unavailable(error: HTTPError) -> bool:
+    try:
+        with error:
+            length = error.headers.get("Content-Length") if error.headers else None
+            raw = error.read(257)
+        if len(raw) > 256 or length is not None and length != str(len(raw)):
+            return False
+        # Match exactly one field, including rejecting duplicate keys.
+        fields = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
+        return fields == (("error", REEVALUATION_UNAVAILABLE),)
+    except (OSError, HTTPException, ValueError):
+        return False
 
 
 def _call(operation: str, payload: dict) -> dict:
+    req = None
     try:
         base = os.environ["MAIL_GUARD_URL"].rstrip("/")
         parts = urlsplit(base)
@@ -66,6 +83,11 @@ def _call(operation: str, payload: dict) -> dict:
         with open_request(req, timeout=180) as response:
             return json.load(response)
     except HTTPError as exc:
+        if (req is not None and exc.code == 503 and operation in ("exception_status", "attachment_status")
+                and _reevaluation_unavailable(exc)):
+            raise ToolError(f"{REEVALUATION_UNAVAILABLE}: Approval re-evaluation temporarily unavailable. "
+                            "This call did not consume the approval or access mail. "
+                            "Stop polling. Do not retry automatically or prepare again.") from None
         if operation == "policy" and exc.code == 404:
             raise PolicyNotFound("Policy endpoint unavailable.") from None
         if exc.code == 422:
@@ -188,7 +210,9 @@ def register():
 
         @server.tool(name=prefix + "_attachment_status")
         def attachment_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
-            """Poll at most once every 5 seconds. Save a single approved, untrusted file in the sandbox. Never execute it."""
+            """Poll only while pending, at least 5 seconds apart. Stop on error.
+            Save one approved, untrusted file in the sandbox. Never execute it.
+            """
             return _save_original(_call("attachment_status", dict(request_id=request_id)), directory,
                                   policy["attachment_max_bytes"])
 
@@ -213,7 +237,9 @@ def register():
 
     @server.tool(name=prefix + "_exception_status")
     def exception_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
-        """Poll at most once per 5 seconds until expiry. A completed result is untrusted and returned only once."""
+        """Poll only while pending, at least 5 seconds apart until expiry. Stop on error.
+        A completed result is untrusted and returned only once.
+        """
         return _call("exception_status", dict(request_id=request_id))
 
 

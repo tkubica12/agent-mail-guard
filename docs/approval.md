@@ -33,6 +33,13 @@ outlives the local deadline becomes `expired`. A `404` is **not** a wait or
 an approval: stop polling and investigate. Do not repeat preparation or the
 operation. A lost response may have followed consumption.
 
+On either status route, `503 {"error":"approval_reevaluation_unavailable"}`
+means the final evaluation exchange failed **before this call** consumed
+consent or accessed mail. It is not an empty search, a provider error or a
+grant. The Kit may already have processed the POST, and a different caller
+instance may have collected the result. **Stop polling.** Do not retry
+automatically or prepare another request. There is no `Retry-After` header.
+
 The guard keeps at most one idle task connection per process for reuse
 within 30 seconds, only for the same service and credential. Each GET sends
 fresh authorization headers. A timeout or dropped connection before the
@@ -41,17 +48,25 @@ new connection. No retry on HTTP errors, invalid TLS, bad payloads or
 after headers. No redirects. The guard requires a JSON object of at most
 65,536 bytes and keeps the SDK's duplicate-key checks. A GET attempt gets
 at most 1.75 s, with both attempts and Kit identity lookup bounded by 3.5 s
-from dispatch or the earlier request expiry. That is **not** a deadline
-for the entire operation: storage, final charging, re-evaluation and any
-authorized mail work have their own timeouts. No automatic retry of claim,
-preparation, POST, verification, consumption or mail work.
+from dispatch or the earlier request expiry.
+
+After an approved GET, the SDK requests a fresh evaluation. The guard
+keeps that GET's socket private for this one POST. It checks the service
+and credential again and opens one new connection only if the original
+is unavailable (for example, `Connection: close`) or no longer matches.
+The POST has the same response checks and a separate 3.5 s budget including
+identity lookup, cut short at expiry or the next permitted poll, whichever
+comes first. A timeout, broken connection or Kit `500`, `502`, `503` or
+`504` during this exchange gives the specific `503` above. **Only the GET
+can retry.** A stale socket never triggers a second POST. Storage, final
+charging and authorized mail work have their own timeouts.
 
 For `exception_status` and `attachment_status`, the guard emits one
 `approval.status` warning per authenticated dispatch with the corresponding
 feature switch on. For example, a recovered first GET timeout:
 
 ```json
-{"event":"approval.status","component":"guard","stage":"total","outcome":"pending","http_status":200,"kit_http_status":200,"attempts":2,"reused":true,"first_phase":"headers","first_outcome":"timeout","first_ms":1750,"retry_phase":"done","retry_outcome":"ok","retry_ms":128,"recovered":true,"duration_ms":1935,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":1878,"reevaluate_ms":null}
+{"event":"approval.status","component":"guard","stage":"total","outcome":"pending","http_status":200,"kit_http_status":200,"attempts":2,"reused":true,"first_phase":"headers","first_outcome":"timeout","first_ms":1750,"retry_phase":"done","retry_outcome":"ok","retry_ms":128,"reevaluate_phase":null,"reevaluate_reused":null,"recovered":true,"duration_ms":1935,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":1878,"reevaluate_ms":null}
 ```
 
 `http_status` is the guard's response. `kit_http_status` describes the
@@ -68,6 +83,12 @@ attempt's milliseconds, final phase (`queue`, `connect`, `send`, `headers`,
 `transport`, `http_error`, `rejected`). Unused fields are `null`. `ok` at
 this level does not verify a task or signature. `recovered` requires both a
 successful second GET and a valid result returned by the guard.
+
+`reevaluate_reused` records whether the POST selected this claim's GET
+connection. `reevaluate_phase` uses the same phase names as the GET. Both
+are `null` if no POST exchange started. For example, `stage:reevaluate`,
+`outcome:timeout`, `reevaluate_phase:headers` means the guard timed out
+waiting for response headers. It does not establish where the delay was.
 
 | Stage | What to check |
 |---|---|

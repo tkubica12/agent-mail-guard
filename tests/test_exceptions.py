@@ -25,7 +25,7 @@ from guard.http import dispatch
 from guard.imap import BODY, ImapBackend
 from guard.model import Attachment, Message
 from guard.quota import configured_quota
-from guard.service import Guard, Policy
+from guard.service import Guard, Policy, configured
 from kit.api import decide, review, routes
 from kit.policy import Policy as KitPolicy
 from kit.store import SQLiteStore, State
@@ -103,9 +103,14 @@ class Kit:
 
         def receive():
             (method, path), options = connection.request.call_args
-            assert method == "GET"
+            data = options.get("body")
+            if method == "POST":
+                assert path == EVALUATE and data and options["headers"]["Content-Type"] == "application/json"
+                assert "Idempotency-Key" not in options["headers"]
+            else:
+                assert method == "GET" and data is None
             connection.sock = None
-            reply = self.fetch(base + path, data=None, headers=options["headers"], status=200)
+            reply = self.fetch(base + path, data=data, headers=options["headers"], status=200)
             return reply if isinstance(reply, HTTPResponse) else http_reply(200, json.dumps(reply).encode())
 
         connection.getresponse.side_effect = receive
@@ -117,6 +122,19 @@ class Kit:
         if response.status_code != status:
             raise Unavailable()
         return response.json
+
+    def lose_evaluation(self, fault):
+        def respond(*args, **kwargs):
+            reply = self.call(*args, **kwargs)
+            if kwargs["data"] is None:
+                return reply
+            assert reply["decision"] is True and "proof" in reply["context"]
+            if isinstance(fault, Exception):
+                raise fault
+            return fault
+
+        self.fetch.reset_mock()
+        self.fetch.side_effect = respond
 
     @contextmanager
     def dropped_poll(self, case, key):
@@ -167,7 +185,7 @@ class Historical(unittest.TestCase):
         self.kit = Kit(self, self.tmp)
         self.provider = fixture()
         self.detector = None
-        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(
+        self.enterContext(patch("guard.http.configured", side_effect=lambda **_: Guard(
             self.provider, Policy.from_env(), self.detector)))
 
     def prepare(self, caller=None, **changes):
@@ -199,7 +217,11 @@ class Historical(unittest.TestCase):
                 self.assertIs(type(value), int)
                 self.assertTrue(0 <= value <= timings["duration_ms"])
         timings.update({name: data.pop(name) for name in ("attempts", "reused", "first_phase", "first_outcome",
-                                                          "retry_phase", "retry_outcome", "recovered")})
+                                                          "retry_phase", "retry_outcome", "recovered",
+                                                          "reevaluate_phase", "reevaluate_reused")})
+        if timings["reevaluate_ms"] is None:
+            self.assertIsNone(timings["reevaluate_phase"])
+            self.assertIsNone(timings["reevaluate_reused"])
         self.assertEqual(data, dict(event="approval.status", component="guard", stage=stage,
                                     outcome=outcome, http_status=code, kit_http_status=kit_code))
         return timings
@@ -262,7 +284,7 @@ class Historical(unittest.TestCase):
                          [("POST", ORIGIN + EVALUATE), ("POST", ORIGIN + REQUESTS)])
         self.assertFalse(self.provider.calls)
 
-    def test_no_retry_at_expiry_or_after_losing_the_evaluation_post(self):
+    def test_no_retry_at_expiry(self):
         self.kit.enroll()
         with patch("time.time", return_value=int(time.time())) as clock:
             key = dict(request_id=self.prepare()["request_id"])
@@ -278,25 +300,67 @@ class Historical(unittest.TestCase):
             self.assertEqual(self.event(logs, "poll", "timeout", 404)["attempts"], 1)
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
             self.kit.fetch.assert_called_once()
+        self.assertFalse(self.provider.calls)
 
-            self.kit.fetch.side_effect = self.kit.call
-            key = self.decide(self.prepare())
+    def test_only_transient_final_exchange_failures_report_unavailability_without_consuming(self):
+        item = self.prepare()
+        key = self.decide(item)
+        api = client(azure=False)
+        snapshot = api.trust.store.read(api.key)["evaluation"]
+        private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["subject"]
+        faults = [
+            (TimeoutError(private), 503, "timeout", "headers"),
+            (ConnectionResetError(private), 503, "transport", "headers"),
+            (ssl.SSLEOFError(private), 503, "transport", "headers"),
+            (ssl.SSLZeroReturnError(private), 503, "transport", "headers"),
+            (http_reply(200, b'{"decision":', b"Content-Type: application/json\r\nContent-Length: 80\r\n"),
+             503, "transport", "body"),
+            (ssl.SSLCertVerificationError(private), 404, "transport", "headers"),
+            (ssl.SSLError(private), 404, "transport", "headers"),
+            (http_reply(200, b'{"decision":false,"decision":true}'), 404, "rejected", "json"),
+            (http_reply(200, b" " * 65537), 404, "rejected", "body"),
+        ]
+        for upstream, expected in ((307, 404), (403, 404), (404, 404), (409, 409), (429, 429),
+                                   (500, 503), (502, 503), (503, 503), (504, 503)):
+            faults.append((http_reply(upstream, private.encode()), expected, "http_error", "headers"))
+        with patch("time.time", return_value=int(time.time())) as clock:
+            for fault, code, outcome, phase in faults:
+                upstream = fault.status if outcome == "http_error" else None
+                with self.subTest(upstream=upstream, outcome=outcome, phase=phase):
+                    self.kit.lose_evaluation(fault)
+                    with self.assertLogs("guard.approval") as logs:
+                        status, result = post("exception_status", **key)
+                    self.assertEqual(status, code)
+                    if code == 503:
+                        self.assertEqual(result, {"error": "approval_reevaluation_unavailable"})
+                    timing = self.event(logs, "reevaluate", outcome, code, upstream)
+                    self.assertEqual((timing["attempts"], timing["reevaluate_phase"], timing["reevaluate_reused"]),
+                                     (1, phase, False))
+                    for value in (ORIGIN, item["request_id"], item["user_code"], self.kit.token, REQUEST["subject"]):
+                        self.assertNotIn(value, str((result, logs.output)))
+                    self.assertEqual(api.trust.store.read(api.key)["evaluation"], snapshot)
+                    self.assertEqual(post("exception_status", **key)[0], 429)
+                    self.assertEqual([c.args[0] for c in self.kit.fetch.call_args_list],
+                                     [ORIGIN + REQUESTS + "/" + key["request_id"], ORIGIN + EVALUATE])
+                    self.assertFalse(self.provider.calls)
+                clock.return_value += item["interval"]
 
-            def lost(*args, **kwargs):
-                send = fetch if kwargs["data"] is not None else self.kit.call
-                return send(*args, **kwargs)
+    def test_late_approved_get_does_not_start_a_post_outside_the_reservation(self):
+        with patch("time.time", return_value=int(time.time())) as clock:
+            item = self.prepare()
+            key = self.decide(item)
+
+            def delayed(*args, **kwargs):
+                reply = self.kit.call(*args, **kwargs)
+                self.assertEqual(reply["task"]["status"], "approved")
+                clock.return_value += item["interval"]
+                return reply
 
             self.kit.fetch.reset_mock()
-            self.kit.fetch.side_effect = lost
-            with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError()) as outgoing, \
-                    self.assertLogs("guard.approval") as logs:
-                self.assertEqual(post("exception_status", **key)[0], 404)
-            outgoing.assert_called_once()
-            self.assertEqual(outgoing.call_args.args[0].get_method(), "POST")
-            self.assertEqual(self.event(logs, "reevaluate", "timeout", 404)["attempts"], 1)
-            self.assertEqual(self.kit.fetch.call_count, 2)
-            self.assertEqual(post("exception_status", **key)[0], 429)
-        self.assertFalse(self.provider.calls)
+            self.kit.fetch.side_effect = delayed
+            self.assertEqual(post("exception_status", **key)[0], 404)
+            self.kit.fetch.assert_called_once()
+            self.assertFalse(self.provider.calls)
 
     def test_pending_cannot_outlive_the_local_deadline(self):
         with patch("time.time", return_value=int(time.time())) as clock:
@@ -628,6 +692,28 @@ class Historical(unittest.TestCase):
             key = self.decide(self.prepare(max_results=1))
             self.assertEqual(post("exception_status", **key)[1]["emails"][0]["body"], "Hotel")
             self.assertEqual(call.call_args.args, ("gmail_GetEmail", {"id": "abc"}))
+
+    def test_consumed_gmail_search_never_replays_and_distinguishes_empty_from_provider_failure(self):
+        self.env.update(MAIL_BACKEND="gmail", GMAIL_GATEWAY_MCP_URL="https://gateway.example.org/mcp")
+        self.enterContext(patch("guard.http.configured", configured))
+        empty = {"structuredContent": {"Emails": []}}
+        completed = 200, dict(status="completed", count=0, withheld=0, emails=[])
+        failure = 502, {"error": "Mail service unavailable."}
+        limited = {"isError": True, "content": [{"text": "Too many requests"}]}
+        with patch("guard.gmail.time.sleep") as sleep:
+            for reply, expected in ((empty, completed), (TimeoutError("private"), failure), (limited, failure)):
+                with self.subTest(reply=reply):
+                    key = self.decide(self.prepare())
+                    with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, reply]) as send:
+                        self.assertEqual(post("exception_status", **key), expected)
+                        self.assertEqual(post("exception_status", **key), (200, {"status": "consumed"}))
+                    self.assertEqual([c.args[0] for c in send.call_args_list],
+                                     ["initialize", "notifications/initialized", "tools/call"])
+                    self.assertEqual(send.call_args.args[1]["name"], "gmail_SearchEmails")
+            sleep.assert_not_called()
+        # A separate, ordinary search retains its existing gateway recovery.
+        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, TimeoutError(), {}, None, empty]):
+            self.assertEqual(post("search")[0], 200)
 
     def test_policy_drift_storage_failure_detector_failure_and_no_retry(self):
         key = self.decide(self.prepare())

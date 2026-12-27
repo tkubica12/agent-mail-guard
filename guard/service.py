@@ -334,12 +334,12 @@ class Guard:
         return documents.previews(self, msg, selected, attachment_ids, limit)
 
 
-def configured() -> Guard:
+def configured(*, allow_retries: bool = True) -> Guard:
     kind = os.environ["MAIL_BACKEND"]
     if kind == "imap":
         from .imap import ImapBackend
         return Guard(ImapBackend(), Policy.from_env(), configured_detector())
     if kind == "gmail":
         from .gmail import GmailBackend
-        return Guard(GmailBackend(), Policy.from_env(), configured_detector())
+        return Guard(GmailBackend(allow_retries=allow_retries), Policy.from_env(), configured_detector())
     raise ValueError("Unknown provider")

@@ -23,7 +23,7 @@ class Assertions(unittest.TestCase):
         self.enterContext(google())
         self.kit = Kit(self, tmp)
         self.provider = fixture()
-        self.enterContext(patch("guard.http.configured", side_effect=lambda: Guard(self.provider, Policy.from_env())))
+        self.enterContext(patch("guard.http.configured", side_effect=lambda **_: Guard(self.provider, Policy.from_env())))
 
     def approved(self, caller=None):
         status, item = post("prepare_exception", caller, **REQUEST)
