@@ -26,19 +26,20 @@ automatically when the agent hits a policy limit.
 
 ## Diagnosing a wait
 
-Only a validated Kit reply can return `pending`. Each active poll reserves
-the next five-second interval in the guard's store **before** calling the Kit.
-An early poll returns `429` without a Kit call. A delayed `pending` that
-outlives the local deadline becomes `expired`. A `404` is **not** a wait or
-an approval: stop polling and investigate. Do not repeat preparation or the
-operation. A lost response may have followed consumption.
+Wait at least five seconds **after** a `pending` reply. Never overlap polls.
+Five seconds is the minimum interval, not a network timeout. The guard
+reserves each poll before calling the Kit. An early poll returns `429`
+without contacting the Kit. Only a validated reply can return `pending`;
+one that outlives the local deadline becomes `expired`.
 
-On either status route, `503 {"error":"approval_reevaluation_unavailable"}`
-means the final evaluation exchange failed **before this call** consumed
-consent or accessed mail. It is not an empty search, a provider error or a
-grant. The Kit may already have processed the POST, and a different caller
-instance may have collected the result. **Stop polling.** Do not retry
-automatically or prepare another request. There is no `Retry-After` header.
+On either status route, `503 {"error":"approval_poll_unavailable"}` means
+the task GET timed out or lost connectivity before final evaluation.
+`503 {"error":"approval_reevaluation_unavailable"}` means the final
+exchange failed; the Kit may already have processed the POST. In both cases
+**this call** did not consume consent or access mail. Another caller may
+have collected the result. Neither error signals denial or an empty search.
+There is no `Retry-After`. **Stop polling on any error**, including `404`.
+Do not retry automatically or prepare another request.
 
 The guard keeps at most one idle task connection per process for reuse
 within 30 seconds, only for the same service and credential. Each GET sends
@@ -46,27 +47,27 @@ fresh authorization headers. A timeout or dropped connection before the
 response headers complete permits **one** more GET of the same task on a
 new connection. No retry on HTTP errors, invalid TLS, bad payloads or
 after headers. No redirects. The guard requires a JSON object of at most
-65,536 bytes and keeps the SDK's duplicate-key checks. A GET attempt gets
-at most 1.75 s, with both attempts and Kit identity lookup bounded by 3.5 s
-from dispatch or the earlier request expiry.
+65,536 bytes and keeps the SDK's duplicate-key checks. A fresh connection
+gets up to 15 s. An idle connection gets 2 s so a stale socket leaves time
+for a fresh attempt. Both GET attempts and Kit identity lookup share 18 s.
 
-After an approved GET, the SDK requests a fresh evaluation. The guard
-keeps that GET's socket private for this one POST. It checks the service
-and credential again and opens one new connection only if the original
-is unavailable (for example, `Connection: close`) or no longer matches.
-The POST has the same response checks and a separate 3.5 s budget including
-identity lookup, cut short at expiry or the next permitted poll, whichever
-comes first. A timeout, broken connection or Kit `500`, `502`, `503` or
-`504` during this exchange gives the specific `503` above. **Only the GET
-can retry.** A stale socket never triggers a second POST. Storage, final
-charging and authorized mail work have their own timeouts.
+After an approved GET, the guard atomically extends the reservation only
+if the stored request, caller, scope and poll timestamp still match. A
+newer poll supersedes a slow one: the older caller cannot send the POST.
+The guard keeps the GET's socket private for that one POST, opening a new
+connection only if the original closed or the service or credential changed.
+The POST gets a separate 15 s including identity lookup, bounded by the
+renewed reservation. A timeout, broken connection or Kit `500`, `502`,
+`503` or `504` here gives the re-evaluation error. **Only the GET can
+retry.** Both budgets end at request expiry. Allow additional client time
+for storage, quota checks and authorized mail access.
 
 For `exception_status` and `attachment_status`, the guard emits one
 `approval.status` warning per authenticated dispatch with the corresponding
 feature switch on. For example, a recovered first GET timeout:
 
 ```json
-{"event":"approval.status","component":"guard","stage":"total","outcome":"pending","http_status":200,"kit_http_status":200,"attempts":2,"reused":true,"first_phase":"headers","first_outcome":"timeout","first_ms":1750,"retry_phase":"done","retry_outcome":"ok","retry_ms":128,"reevaluate_phase":null,"reevaluate_reused":null,"recovered":true,"duration_ms":1935,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":1878,"reevaluate_ms":null}
+{"event":"approval.status","component":"guard","stage":"total","outcome":"pending","http_status":200,"kit_http_status":200,"attempts":2,"reused":true,"first_phase":"headers","first_outcome":"timeout","first_ms":2000,"retry_phase":"done","retry_outcome":"ok","retry_ms":128,"reevaluate_phase":null,"reevaluate_reused":null,"recovered":true,"duration_ms":2185,"quota_ms":16,"store_ms":38,"identity_ms":0,"poll_ms":2128,"reevaluate_ms":null}
 ```
 
 `http_status` is the guard's response. `kit_http_status` describes the
@@ -108,7 +109,7 @@ lookup. `poll_ms` and `reevaluate_ms` include Kit token lookup (`identity_ms`
 is its combined time, including cache hits). Do not sum overlapping times.
 
 Check stderr or `FunctionAppLogs` with `Function.<route>.User` at `Warning`.
-Compare timings in the same window with [Kit v0.2.1's `approval.poll` events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.1/deploy/README.md#diagnosing-task-polling).
+Compare timings in the same window with [Kit v0.2.2's `approval.poll` and `approval.evaluate` events](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.2/deploy/README.md#diagnosing-task-polling).
 These events have **no identifiers** for joining individual calls. They omit
 URLs, credentials, codes, payloads and exception text. Keep request and
 dependency tracing off. Neither a log entry nor its absence proves delivery.

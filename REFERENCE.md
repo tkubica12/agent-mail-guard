@@ -549,13 +549,19 @@ or processing failure, `503` unavailable policy, quota, approval verification
 or incomplete sync.
 Provider errors are not returned to the caller.
 
-Only `/api/exception_status` and `/api/attachment_status` can return HTTP
-`503` with exactly `{"error":"approval_reevaluation_unavailable"}`. The
-final Kit exchange failed before **this call** consumed approval or accessed
-mail. This does not indicate whether the Kit received the POST or another
-collector succeeded. **Stop polling; do not automatically retry or prepare
-again.** No `Retry-After` is sent. Do not infer this condition from other
-`503` responses. An approved search with no matches returns HTTP `200`
+Only `/api/exception_status` and `/api/attachment_status` return these exact
+HTTP `503` errors:
+
+- `{"error":"approval_poll_unavailable"}`: the guard could not read the Kit
+  task due to a timeout or connection failure. No final evaluation was sent.
+- `{"error":"approval_reevaluation_unavailable"}`: the final exchange failed.
+  The Kit may already have processed the POST.
+
+Neither error means denial, `pending` or a mail provider failure. **This
+call** did not consume consent or access mail. Another collector may have
+succeeded. **Stop polling; do not automatically retry or prepare again.**
+No `Retry-After` is sent. Do not infer this condition from other `503`
+responses. An approved search with no matches returns HTTP `200`
 with `{"status":"completed","emails":[],"count":0,"withheld":0}`.
 
 ## MCP
@@ -579,9 +585,9 @@ The adapter reads `/api/policy` at startup to set tool limits. Only HTTP
 server limits. Other errors, including `403`, `5xx` and an invalid policy,
 stop discovery. Restart after changes; `mail_policy` retrieves current
 caps. When enabled, `mail_prepare_exception` and `mail_exception_status`
-allow requests and polling, **never approval**. Both status tools surface the
-specific `503` above as a tool error with the `approval_reevaluation_unavailable`
-code, never as a mailbox result. No bulk download tool is exposed.
+allow requests and polling, **never approval**. Both status tools surface
+the two `503` codes above as tool errors, never as mailbox results. No bulk
+download tool is exposed.
 
 `mail_attachment_preview` appears when enabled. `mail_attachment_previews`
 also requires `read` and the advertised `attachment_preview_batch` capability.
@@ -752,7 +758,8 @@ The guard itself [verifies each approval](#decision-verification).
    fresh WebAuthn user verification even when signed in. The code, login,
    click, polling ID or a stored status alone cannot grant access.
 5. As the original caller, poll `/api/exception_status` with `{"request_id":"…"}`
-   at most once every five seconds. Wait only while `pending`. Stop on
+   only after `pending`, at least five seconds after the last reply. Never
+   overlap polls: the interval is not a response timeout. Stop on
    `denied`, `expired`, `consumed`, `completed` or an error. A `429` can mean
    throttling or a quota limit. Only one poll can receive `completed` with
    `count`, `withheld` and `emails`, without message IDs, thread IDs, file
@@ -807,9 +814,10 @@ further action. A bound terminal replay reads the existing status without a
 Kit call or rewriting the approval record. Reserving an active poll and
 consuming a grant still require acknowledged writes.
 The guard can recover once from a dropped connection or timeout before
-the task GET response. It reserves that GET's connection for the final
-evaluation POST when the service and credential still match. The POST
-is never retried. The pinned SDK still owns the claim, evaluation body,
+the task GET response. Before the final evaluation POST it conditionally
+extends the same poll's reservation and reuses its connection when the
+service and credential still match. The POST is never retried.
+The pinned SDK still owns the claim, evaluation body,
 verification and consumption. Never retry the whole operation to recover
 a lost result.
 For active features `/api/policy` checks local settings, not enrollment or
@@ -824,10 +832,10 @@ Treat deployment packages, storage administration and settings as privileged.
 
 ### Owner site setup
 
-Follow the [Kit v0.2.1 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.1/deploy/README.md)
+Follow the [Kit v0.2.2 deployment guide](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.2/deploy/README.md)
 to run it separately with its own storage and Google OAuth client. Its SDK
-is identical to the [pinned build input](#build-inputs). Prefer v0.2.1
-for read-only status lookups and polling diagnostics. The v0.2.0 service
+is identical to the [pinned build input](#build-inputs). Prefer v0.2.2
+for read-only status lookups and final evaluation. The v0.2.0 service
 also supports notifications; v0.1.0 works with manual codes, without
 diagnostic IDs. Keep `MAIL_EXCEPTIONS` and `MAIL_ATTACHMENT_ORIGINALS`
 off during setup.
@@ -924,7 +932,7 @@ PYTHONPATH="$KIT_DIR" python -m unittest discover -s tests -v
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
 and simulated sign-in and authenticator data. No real mailbox is required.
-Use Kit v0.2.1 to exercise read-only status lookups and Web Push for a
+Use Kit v0.2.2 to exercise read-only status lookups and Web Push for a
 historical request. The suite mocks notification delivery and checks code
 comparison and passkey verification. It skips the read-only check on v0.2.0
 and both cases on v0.1.0. Polling fault tests use only local peers.

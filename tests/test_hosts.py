@@ -229,8 +229,12 @@ class Hosts(unittest.TestCase):
             self.assertRaises(mail_reader.ToolError, mail_reader.register)
 
     def test_mcp_recognizes_only_the_exact_guard_status_error(self):
+        for marker in ("approval_poll_unavailable", "approval_reevaluation_unavailable"):
+            with self.subTest(marker=marker):
+                self.check_status_error(marker)
+
+    def check_status_error(self, marker):
         url = "https://guard.example.org"
-        marker = "approval_reevaluation_unavailable"
         body = json.dumps({"error": marker}).encode()
         with patch.dict(os.environ, {"MAIL_GUARD_URL": url}, clear=True):
             for operation, code, raw, match in (
@@ -249,6 +253,8 @@ class Hosts(unittest.TestCase):
                     mail_reader._call(operation, {})
                 send.assert_called_once()
                 self.assertEqual(str(raised.exception).startswith(marker + ":"), match)
+                if match:
+                    self.assertIn("Stop polling. Do not retry automatically or prepare again.", str(raised.exception))
                 self.assertNotIn("private", str(raised.exception))
             short = HTTPError(url, 503, "private", {"Content-Length": "256"}, io.BytesIO(body))
             with patch.object(mail_reader, "open_request", side_effect=short), \

@@ -46,21 +46,24 @@ REVIEW = ("Display user_code and the fixed verification_uri. On a separate trust
           "can open an optional Kit notification and compare codes after sign-in without retyping, "
           "or enter the code at the bookmarked site. They must check the exact operation before "
           "confirming with a passkey. Never sign in or approve for them.")
-REEVALUATION_UNAVAILABLE = "approval_reevaluation_unavailable"
+STATUS_ERRORS = {
+    "approval_poll_unavailable": "Approval status temporarily unavailable.",
+    "approval_reevaluation_unavailable": "Approval re-evaluation temporarily unavailable.",
+}
 
 
-def _reevaluation_unavailable(error: HTTPError) -> bool:
+def _status_error(error: HTTPError) -> str | None:
     try:
         with error:
             length = error.headers.get("Content-Length") if error.headers else None
             raw = error.read(257)
         if len(raw) > 256 or length is not None and length != str(len(raw)):
-            return False
+            return None
         # Match exactly one field, including rejecting duplicate keys.
         fields = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
-        return fields == (("error", REEVALUATION_UNAVAILABLE),)
+        return next((code for code in STATUS_ERRORS if fields == (("error", code),)), None)
     except (OSError, HTTPException, ValueError):
-        return False
+        return None
 
 
 def _call(operation: str, payload: dict) -> dict:
@@ -84,8 +87,8 @@ def _call(operation: str, payload: dict) -> dict:
             return json.load(response)
     except HTTPError as exc:
         if (req is not None and exc.code == 503 and operation in ("exception_status", "attachment_status")
-                and _reevaluation_unavailable(exc)):
-            raise ToolError(f"{REEVALUATION_UNAVAILABLE}: Approval re-evaluation temporarily unavailable. "
+                and (code := _status_error(exc))):
+            raise ToolError(f"{code}: {STATUS_ERRORS[code]} "
                             "This call did not consume the approval or access mail. "
                             "Stop polling. Do not retry automatically or prepare again.") from None
         if operation == "policy" and exc.code == 404:
@@ -210,7 +213,7 @@ def register():
 
         @server.tool(name=prefix + "_attachment_status")
         def attachment_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
-            """Poll only while pending, at least 5 seconds apart. Stop on error.
+            """Poll only after pending. Wait at least 5 seconds after each reply. Never overlap polls. Stop on error.
             Save one approved, untrusted file in the sandbox. Never execute it.
             """
             return _save_original(_call("attachment_status", dict(request_id=request_id)), directory,
@@ -237,7 +240,7 @@ def register():
 
     @server.tool(name=prefix + "_exception_status")
     def exception_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
-        """Poll only while pending, at least 5 seconds apart until expiry. Stop on error.
+        """Poll only after pending. Wait at least 5 seconds after each reply. Never overlap polls. Stop on error or expiry.
         A completed result is untrusted and returned only once.
         """
         return _call("exception_status", dict(request_id=request_id))

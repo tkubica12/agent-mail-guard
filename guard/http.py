@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from approval_kit import Busy, SlowDown, Unavailable
 
 from . import documents, exceptions
-from .approval import Collection, NotConfigured, ReevaluationUnavailable
+from .approval import Collection, NotConfigured, PollUnavailable, ReevaluationUnavailable
 from .model import NotFound, StaleCursor, SyncUnavailable, UserError
 from .quota import Exceeded, configured_quota
 from .service import Policy, configured
@@ -120,6 +120,8 @@ def _dispatch(operation, raw, caller, local_id, collection):
         return 409, {"error": "Another request is active. Wait for it to finish."}
     except SlowDown:
         return 429, {"error": "Request rate limited. Wait before retrying."}
+    except PollUnavailable:
+        return 503, {"error": "approval_poll_unavailable"}
     except ReevaluationUnavailable:
         return 503, {"error": "approval_reevaluation_unavailable"}
     except Unavailable:

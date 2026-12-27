@@ -1,10 +1,13 @@
 """Guard-owned approval state and the enrollment-only channel from Agent Approval Kit."""
 
+import errno
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import time
 from contextlib import contextmanager, nullcontext
@@ -24,10 +27,15 @@ from .quota import BlobStore, Exceeded, SQLiteStore
 MAX_ENROLLMENT = 16 * 1024
 RESOURCE = r"(?:api://)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 LOGGER = logging.getLogger(__name__)
+UNREACHABLE = (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETRESET)
 
 
 class NotConfigured(ValueError):
     """Approval configuration is missing or invalid."""
+
+
+class PollUnavailable(Unavailable):
+    """The task GET failed before this claim could evaluate or consume."""
 
 
 class ReevaluationUnavailable(Unavailable):
@@ -120,22 +128,47 @@ class _ClaimStore:
     def __init__(self, store, collection):
         self.store = store
         self.collection = collection
+        self.reservation = None
 
     def read(self, key):
         with self.collection.measure("anchor"):
             return self.store.read(key)
 
+    def reserve_evaluation(self, key):
+        # The SDK advances next_poll on every poll. Match the entire saved
+        # record so a slow GET cannot take over a newer poll's reservation.
+        def extend(current):
+            require(self.reservation is not None and current.get("id") == self.reservation["id"])
+            if current.get("next_poll") != self.reservation["next_poll"]:
+                raise SlowDown()
+            now = time.time()
+            require(current == self.reservation and now < current["expires"])
+            # Leave a second for the write acknowledgement. Neither a slow
+            # commit nor the extended reservation can move the actual expiry.
+            until = max(current["next_poll"], math.ceil(now + poll.ATTEMPT) + 1)
+            return dict(current, next_poll=min(current["expires"], until))
+
+        with self.collection.measure("reserve"):
+            self.reservation = self.store.update(key, extend, {})
+            self.collection.reserved_until = self.reservation["next_poll"]
+
     def update(self, key, change, initial):
         reserve = self.collection.deadline is None
+
+        def transition(current):
+            if not reserve:
+                require(current == self.reservation)
+            return change(current)
+
         with self.collection.measure("reserve" if reserve else "consume"):
             # Only a bound terminal replay returns the unchanged snapshot. Both
             # next_poll and consumption still require a confirmed atomic write.
-            item = self.store.update(key, change, initial, skip_unchanged=reserve)
+            item = self.store.update(key, transition, initial, skip_unchanged=reserve)
             if "status" not in item:
                 # The SDK returns no expiry for pending. Check the local deadline
                 # again at release, after the round trip and final quota charge.
+                self.reservation = item
                 self.collection.deadline = item["expires"]
-                self.collection.reserved_until = min(item["expires"], item["next_poll"])
             elif item["status"] not in ("denied", "expired", "consumed"):
                 raise Unavailable()
             elif not reserve:
@@ -151,18 +184,20 @@ class _StatusClient(Client):
             poll.release(self.trust.store.collection)
 
     def _call(self, path, body=None, *, key=None):
-        # The SDK constructs the evaluation and verifies its proof. Only the
-        # transport for the two exchanges inside a claim is different.
+        # The SDK still constructs the evaluation and verifies its proof.
         collection = self.trust.store.collection
         posting = body is not None
-        expires = collection.reserved_until if posting else collection.deadline
-        require(key is None and expires is not None)
+        expires = collection.deadline
+        require(key is None and expires is not None and time.time() < expires)
         if posting:
-            require(path == EVALUATE and time.time() < expires)
+            require(path == EVALUATE)
+            self.trust.store.reserve_evaluation(self.key)
+            expires = collection.reserved_until
+            require(time.time() < expires)
             collection.kit_http_status = None
         with collection.measure("reevaluate" if posting else "poll"):
-            start = time.monotonic() if posting else collection.started / 1_000_000_000
-            end = min(start + poll.BUDGET, time.monotonic() + (expires - time.time()))
+            budget = poll.ATTEMPT if posting else poll.BUDGET
+            end = time.monotonic() + min(budget, expires - time.time())
             token = self.token(end) if callable(self.token) else self.token
             try:
                 if posting:
@@ -178,9 +213,14 @@ class _StatusClient(Client):
                     raise Busy() from None
                 raise Unavailable() from None
             except (OSError, HTTPException, ValueError) as exc:
-                if posting and isinstance(exc, (TimeoutError, ConnectionError, IncompleteRead,
-                                                SSLEOFError, SSLZeroReturnError)):
-                    raise ReevaluationUnavailable() from None
+                cause = exc.reason if not posting and isinstance(exc, URLError) else exc
+                if isinstance(cause, (TimeoutError, ConnectionError, IncompleteRead, SSLEOFError, SSLZeroReturnError)):
+                    if posting:
+                        raise ReevaluationUnavailable() from None
+                    raise PollUnavailable() from None
+                if not posting and (isinstance(cause, socket.gaierror)
+                                    or isinstance(cause, OSError) and cause.errno in UNREACHABLE):
+                    raise PollUnavailable() from None
                 raise Unavailable() from None
         collection.kit_http_status = 200
         collection.stage = "verify" if posting else "check"

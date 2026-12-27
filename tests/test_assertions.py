@@ -49,7 +49,7 @@ class Assertions(unittest.TestCase):
                 self.assertEqual(post("exception_status", **key), (404, {"error": "Request unavailable. No access granted."}))
                 self.assertFalse(self.provider.calls)
                 self.assertEqual(api.trust.store.read(api.key)["evaluation"], snapshot)
-            now += 6
+            now = api.trust.store.read(api.key)["next_poll"]
         self.kit.fetch.side_effect = self.kit.call
         with patch("time.time", return_value=now):
             status, result = post("exception_status", **key)
@@ -109,10 +109,11 @@ class Assertions(unittest.TestCase):
 
     def test_change_to_owner_or_app_configuration_never_redirects_a_grant(self):
         key = self.approved()
+        api = client(azure=False)
         for field in ("APP_ID", "AUDIENCE", "OWNER", "OWNER_EMAIL", "GOOGLE_CLIENT_ID"):
             value = "other@example.org" if field == "OWNER_EMAIL" else "other"
             with self.subTest(field=field), patch.dict(self.env, {"MAIL_APPROVAL_" + field: value}):
-                with patch("time.time", return_value=time.time() + (12 if field == "GOOGLE_CLIENT_ID" else 6)):
+                with patch("time.time", return_value=api.trust.store.read(api.key).get("next_poll", time.time())):
                     self.assertEqual(post("exception_status", **key)[0], 404)
                     self.assertFalse(self.provider.calls)
 
@@ -124,6 +125,31 @@ class Assertions(unittest.TestCase):
         self.assertEqual(result[0], 502)
         self.assertNotIn("private", str((logs.output, result)))
         self.assertFalse(self.provider.calls)
+
+    def test_lost_renewal_acknowledgement_stops_before_the_final_post(self):
+        self.env.update(MAIL_APPROVAL_API_RESOURCE="api://00000000-0000-0000-0000-000000000001",
+                        MAIL_APPROVAL_TRUST_BLOB_URL="https://example.blob.core.windows.net/trust")
+        remote = Blob()
+
+        def lost_ack(req, timeout):
+            response = remote(req, timeout)
+            if req.data and self.kit.fetch.called:  # The write after the approved GET.
+                raise TimeoutError()
+            return response
+
+        with patch("guard.approval.managed_identity_token", return_value=self.kit.token), \
+                patch("guard.quota.managed_identity_token", return_value="synthetic"), \
+                patch("guard.quota.open_request", side_effect=remote) as store:
+            key = self.approved("first")
+            self.kit.fetch.reset_mock()
+            store.side_effect = lost_ack
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("exception_status", "first", **key)[0], 502)
+            event = json.loads(logs.records[0].getMessage())
+            self.assertEqual((event["stage"], event["outcome"], event["kit_http_status"]), ("reserve", "timeout", 200))
+            self.kit.fetch.assert_called_once()
+            self.assertIsNone(self.kit.fetch.call_args.kwargs["data"])
+            self.assertFalse(self.provider.calls)
 
     def test_lost_conditional_write_discards_the_verified_grant(self):
         self.env.update(MAIL_APPROVAL_API_RESOURCE="api://00000000-0000-0000-0000-000000000001",

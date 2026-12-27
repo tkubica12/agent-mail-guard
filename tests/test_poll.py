@@ -20,7 +20,7 @@ from werkzeug.serving import make_ssl_devcert
 from approval_kit import Busy, SlowDown, Unavailable
 from approval_kit.client import EVALUATE, REQUESTS
 from guard import poll
-from guard.approval import Collection, NotConfigured, ReevaluationUnavailable, client
+from guard.approval import Collection, NotConfigured, PollUnavailable, ReevaluationUnavailable, client
 from test_exceptions import http_reply, settings
 
 TASK = b'{"task":{"status":"pending"}}'
@@ -44,6 +44,9 @@ class Peer(BaseHTTPRequestHandler):
     def reply(self, body):
         self.server.seen.append((self.path, self.client_address, self.headers["Authorization"]))
         action = next(self.server.actions, "ok")
+        if action == "late" and self.server.stop.wait(11):
+            self.close_connection = True
+            return
         if action in ("stall", "partial"):
             self.close_connection = True
             if action == "partial":
@@ -108,6 +111,14 @@ class Polling(unittest.TestCase):
         (_, _, _, reused), = self.get().attempts
         self.assertIs(reused, expected)
 
+    def reserved(self):
+        collection = Collection()
+        api = client(azure=False, collection=collection)
+        now = int(time.time())
+        item = dict(id=self.path.split("/")[-1], expires=now + 300, next_poll=now + 5)
+        api.trust.store.update(api.key, lambda _: item, {})
+        return collection, api
+
     def test_reuse_is_exclusive_to_one_origin_and_bearer(self):
         first = self.serve()
         old = self.token.read_text("ascii")
@@ -137,14 +148,15 @@ class Polling(unittest.TestCase):
         self.assertNotEqual(server.seen[2][1], server.seen[3][1])
 
     def test_two_real_timeouts_and_a_trickling_body_are_bounded_and_never_reused(self):
+        self.enterContext(patch.multiple(poll, ATTEMPT=1, BUDGET=1.5))
         server = self.serve("stall", "stall", "trickle")
         start = time.monotonic()
-        attempts = self.get(Unavailable).attempts
-        self.assertTrue(3.0 <= time.monotonic() - start < 4.8)
+        attempts = self.get(PollUnavailable).attempts
+        self.assertTrue(1.3 <= time.monotonic() - start < 2.8)
         self.assertEqual([attempt[:2] for attempt in attempts], [("headers", "timeout")] * 2)
         self.assertEqual(server.seen[0][0], server.seen[1][0])
         start = time.monotonic()
-        attempt, = self.get(Unavailable).attempts
+        attempt, = self.get(PollUnavailable).attempts
         self.assertLess(time.monotonic() - start, 2.5)
         self.assertEqual(attempt[:2], ("body", "timeout"))
         self.check_reuse(False)
@@ -166,6 +178,7 @@ class Polling(unittest.TestCase):
         return server
 
     def test_worker_after_tls_timeout_can_reuse_the_recovery_connection(self):
+        self.enterContext(patch.object(poll, "ATTEMPT", 1.5))
         server = self.tls("partial", "ok", "ok")
         with ThreadPoolExecutor(1) as first, ThreadPoolExecutor(1) as second:
             # Give the worker interrupted in SSL_read a healthy socket opened by its peer.
@@ -178,14 +191,19 @@ class Polling(unittest.TestCase):
         self.assertNotEqual(server.seen[0][1], server.seen[1][1])
         self.assertEqual(server.seen[1][1], server.seen[2][1])
 
+    def test_fresh_tls_get_waits_for_a_late_first_byte_without_restarting(self):
+        server = self.tls("late")
+        attempt, = self.get().attempts
+        self.assertEqual(attempt[:2], ("done", "ok"))
+        self.assertGreaterEqual(attempt[2], 10000)
+        self.assertEqual(len(server.seen), 1)
+
     def test_only_the_same_claim_and_credential_can_reuse_the_get_for_a_post(self):
         server = self.tls()
         body = {"context": {"approval": {"id": secrets.token_urlsafe(24)}}}
         for rotate in (False, True):
             with self.subTest(rotate=rotate):
-                collection = Collection()
-                collection.deadline = collection.reserved_until = time.time() + 5
-                api = client(azure=False, collection=collection)
+                collection, api = self.reserved()
                 api._call(self.path)
                 self.check_reuse(False)  # An overlapping poll cannot borrow this socket.
                 if rotate:
@@ -203,9 +221,7 @@ class Polling(unittest.TestCase):
         for serve in (self.serve, self.tls):
             with self.subTest(transport=serve.__name__):
                 server = serve("stale")
-                collection = Collection()
-                collection.deadline = collection.reserved_until = time.time() + 5
-                api = client(azure=False, collection=collection)
+                collection, api = self.reserved()
                 api._call(self.path)
                 self.assertTrue(server.closed.wait(2))
                 self.assertRaises(ReevaluationUnavailable, api._call, EVALUATE, {})
@@ -231,13 +247,16 @@ class Polling(unittest.TestCase):
             (TASK, b"Content-Type: text/html\r\n"), (TASK, JSON * 2), (b"Forbidden", JSON),
             (b'{"task":{"status":"denied","status":"pending"}}', JSON), (b'{"value":NaN}', JSON),
             (b"[" + TASK + b"]", JSON), (TASK + b"\xff", JSON), (TASK.ljust(65537), JSON),
-            (TASK, JSON + b"Content-Encoding: gzip\r\n"), (TASK, JSON + b"Content-Length: 80\r\n"),
+            (TASK, JSON + b"Content-Encoding: gzip\r\n"),
             (TASK, JSON + length * 2), (TASK, JSON + b"Transfer-Encoding: chunked\r\n" + length),
         ):
             with self.subTest(size=len(body), headers=headers):
                 conn.getresponse.return_value = http_reply(200, body, headers)
                 attempt, = self.get(Unavailable).attempts
                 self.assertEqual(attempt[1], "rejected")
+        conn.getresponse.return_value = http_reply(200, TASK, JSON + b"Content-Length: 80\r\n")
+        attempt, = self.get(PollUnavailable).attempts
+        self.assertEqual(attempt[:2], ("body", "disconnect"))
 
     def test_late_connection_never_sends_or_returns_to_pool(self):
         slow = Mock()

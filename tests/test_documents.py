@@ -455,6 +455,17 @@ class Original(unittest.TestCase):
         self.assertFalse(self.g.provider.calls)
         self.convert.assert_not_called()
 
+    def test_exhausted_poll_never_refetches_or_releases_the_original(self):
+        key = self.approve()
+        self.g.provider.calls.clear()
+        self.convert.reset_mock()
+        self.kit.fetch.reset_mock()
+        self.kit.fetch.side_effect = TimeoutError()
+        self.assertEqual(post("attachment_status", **key), (503, {"error": "approval_poll_unavailable"}))
+        self.assertEqual([c.kwargs["data"] for c in self.kit.fetch.call_args_list], [None, None])
+        self.assertFalse(self.g.provider.calls)
+        self.convert.assert_not_called()
+
     def test_file_and_history_consent_cannot_cross_routes(self):
         self.env.update(MAIL_MAX_AGE_DAYS="60", MAIL_EXCEPTIONS="true")
         self.msg.date = datetime.now(timezone.utc).isoformat()

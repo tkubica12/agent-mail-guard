@@ -9,7 +9,7 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from http.client import HTTPConnection, HTTPSConnection, RemoteDisconnected
+from http.client import HTTPConnection, HTTPSConnection, IncompleteRead, RemoteDisconnected
 from threading import Event, Lock
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -17,8 +17,9 @@ from urllib.parse import urlsplit
 from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import ID, loads, require
 
-BUDGET = 3.5
-ATTEMPT = 1.75
+BUDGET = 18
+ATTEMPT = 15
+REUSED_ATTEMPT = 2
 MAX_BODY = 65536
 _workers = ThreadPoolExecutor(max_workers=4)
 _lock = Lock()
@@ -171,11 +172,14 @@ def read(base, path, token, end, collection):
         start = time.monotonic()
         if start >= end or time.time() >= collection.deadline:
             raise TimeoutError()
-        attempt = _Exchange(min(end, start + ATTEMPT), collection.deadline, key, None if retry else _swap(None))
+        attempt = _Exchange(end, collection.deadline, key, None if retry else _swap(None))
+        # Leave room for a full fresh connection if an idle socket has gone stale.
+        attempt.end = min(end, start + (REUSED_ATTEMPT if attempt.reused else ATTEMPT))
         outcome = "rejected"
         try:
             result = before(attempt.end, attempt.exchange, base, path, token, abandon=attempt.abandon)
-        except (TimeoutError, RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+        except (TimeoutError, RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                ssl.SSLEOFError, ssl.SSLZeroReturnError) as exc:
             timed_out = isinstance(exc, TimeoutError)
             outcome = "timeout" if timed_out else "disconnect"
             # A timeout on the final budget leaves no retry, even if the
@@ -183,6 +187,9 @@ def read(base, path, token, end, collection):
             if retry or attempt.phase not in ("connect", "send", "headers") or (timed_out and attempt.end == end):
                 raise
             # A single new connection, only before any final HTTP response.
+        except IncompleteRead:
+            outcome = "disconnect"
+            raise
         except HTTPError:
             outcome = "http_error"
             raise

@@ -1,9 +1,12 @@
+import errno
 import io
 import json
 import os
 import secrets
+import socket
 import ssl
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -239,24 +242,30 @@ class Historical(unittest.TestCase):
         key = dict(request_id=item["request_id"])
         private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["subject"]
         with patch("time.time", return_value=int(time.time())) as clock:
-            for fault, count, stage, reason, observed in (
-                (TimeoutError(private), 2, "poll", "timeout", None),
-                (URLError(TimeoutError(private)), 1, "poll", "timeout", None),
-                (ConnectionResetError(private), 2, "poll", "transport", None),
-                (ssl.SSLCertVerificationError(private), 1, "poll", "transport", None),
-                (http_reply(403, private.encode()), 1, "poll", "http_error", 403),
-                (http_reply(404, private.encode()), 1, "poll", "http_error", 404),
-                (http_reply(503, private.encode()), 1, "poll", "http_error", 503),
-                (http_reply(200, b"not json"), 1, "poll", "rejected", None),
-                (http_reply(200, b'{"task":{"status":"pending"}}'), 1, "check", "rejected", 200),
+            for fault, count, stage, reason, observed, code in (
+                (TimeoutError(private), 2, "poll", "timeout", None, 503),
+                (URLError(TimeoutError(private)), 1, "poll", "timeout", None, 503),
+                (ConnectionResetError(private), 2, "poll", "transport", None, 503),
+                (ssl.SSLEOFError(private), 2, "poll", "transport", None, 503),
+                (socket.gaierror(private), 1, "poll", "transport", None, 503),
+                (OSError(errno.ENETUNREACH, private), 1, "poll", "transport", None, 503),
+                (OSError(errno.EACCES, private), 1, "poll", "transport", None, 404),
+                (http_reply(200, b"{", b"Content-Type: application/json\r\nContent-Length: 10\r\n"),
+                 1, "poll", "transport", None, 503),
+                (ssl.SSLCertVerificationError(private), 1, "poll", "transport", None, 404),
+                (http_reply(403, private.encode()), 1, "poll", "http_error", 403, 404),
+                (http_reply(404, private.encode()), 1, "poll", "http_error", 404, 404),
+                (http_reply(503, private.encode()), 1, "poll", "http_error", 503, 404),
+                (http_reply(200, b"not json"), 1, "poll", "rejected", None, 404),
+                (http_reply(200, b'{"task":{"status":"pending"}}'), 1, "check", "rejected", 200, 404),
             ):
                 self.kit.fetch.reset_mock()
                 self.kit.fetch.side_effect = [fault] * count
                 with self.subTest(reason=reason, count=count), self.assertLogs("guard.approval") as logs:
-                    self.assertEqual(post("exception_status", **key),
-                                     (404, {"error": "Request unavailable. No access granted."}))
+                    message = "approval_poll_unavailable" if code == 503 else "Request unavailable. No access granted."
+                    self.assertEqual(post("exception_status", **key), (code, {"error": message}))
                     self.assertEqual(self.kit.fetch.call_count, count)
-                timing = self.event(logs, stage, reason, 404, observed)
+                timing = self.event(logs, stage, reason, code, observed)
                 self.assertEqual(timing["attempts"], count)
                 self.assertIs(timing["recovered"], False)
                 self.assertIsNotNone(timing["first_ms"])
@@ -296,8 +305,8 @@ class Historical(unittest.TestCase):
             self.kit.fetch.reset_mock()
             self.kit.fetch.side_effect = expired
             with self.assertLogs("guard.approval") as logs:
-                self.assertEqual(post("exception_status", **key)[0], 404)
-            self.assertEqual(self.event(logs, "poll", "timeout", 404)["attempts"], 1)
+                self.assertEqual(post("exception_status", **key), (503, {"error": "approval_poll_unavailable"}))
+            self.assertEqual(self.event(logs, "poll", "timeout", 503)["attempts"], 1)
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
             self.kit.fetch.assert_called_once()
         self.assertFalse(self.provider.calls)
@@ -343,24 +352,80 @@ class Historical(unittest.TestCase):
                     self.assertEqual([c.args[0] for c in self.kit.fetch.call_args_list],
                                      [ORIGIN + REQUESTS + "/" + key["request_id"], ORIGIN + EVALUATE])
                     self.assertFalse(self.provider.calls)
-                clock.return_value += item["interval"]
+                clock.return_value = api.trust.store.read(api.key)["next_poll"]
 
-    def test_late_approved_get_does_not_start_a_post_outside_the_reservation(self):
-        with patch("time.time", return_value=int(time.time())) as clock:
-            item = self.prepare()
-            key = self.decide(item)
+    def test_slow_approval_renews_the_reservation_for_one_slow_evaluation(self):
+        key = self.decide(self.prepare())
+        with patch("time.time", return_value=int(time.time())) as clock, \
+                patch("time.monotonic", return_value=time.monotonic()) as elapsed:
 
             def delayed(*args, **kwargs):
                 reply = self.kit.call(*args, **kwargs)
-                self.assertEqual(reply["task"]["status"], "approved")
-                clock.return_value += item["interval"]
+                clock.return_value += 12
+                elapsed.return_value += 12
+                if kwargs["data"] is not None:
+                    self.assertEqual(post("exception_status", **key)[0], 429)
                 return reply
 
             self.kit.fetch.reset_mock()
             self.kit.fetch.side_effect = delayed
-            self.assertEqual(post("exception_status", **key)[0], 404)
-            self.kit.fetch.assert_called_once()
-            self.assertFalse(self.provider.calls)
+            self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
+            self.assertEqual(post("exception_status", **key), (200, {"status": "consumed"}))
+            self.assertEqual([c.kwargs["data"] is None for c in self.kit.fetch.call_args_list], [True, False])
+            self.assertEqual(len(self.provider.calls), 1)
+
+    def test_an_older_get_cannot_take_over_a_newer_poll(self):
+        item = self.prepare()
+        key = self.decide(item)
+        waiting, release = threading.Event(), threading.Event()
+
+        def delay_first(*args, **kwargs):
+            reply = self.kit.call(*args, **kwargs)
+            if not waiting.is_set():
+                waiting.set()
+                self.assertTrue(release.wait(5))
+            return reply
+
+        self.kit.fetch.reset_mock()
+        self.kit.fetch.side_effect = delay_first
+        with patch("time.time", return_value=int(time.time())) as clock, ThreadPoolExecutor(1) as worker:
+            older = worker.submit(post, "exception_status", **key)
+            try:
+                self.assertTrue(waiting.wait(3))
+                clock.return_value += item["interval"] + 1
+                self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
+            finally:
+                release.set()
+            self.assertEqual(older.result()[0], 429)
+        self.assertEqual([c.kwargs["data"] is None for c in self.kit.fetch.call_args_list], [True, True, False])
+        self.assertEqual(len(self.provider.calls), 1)
+
+    def test_changed_snapshot_or_expired_get_never_sends_the_post(self):
+        api = client(azure=False)
+
+        def change_caller(current):
+            current["evaluation"]["subject"]["id"] = "other"
+            return current
+
+        with patch("time.time", return_value=int(time.time())) as clock:
+            for expire in (False, True):
+                key = self.decide(self.prepare())
+
+                def delayed(*args, **kwargs):
+                    reply = self.kit.call(*args, **kwargs)
+                    if expire:
+                        clock.return_value += 300
+                    else:
+                        api.trust.store.update(api.key, change_caller, {})
+                    return reply
+
+                self.kit.fetch.reset_mock()
+                self.kit.fetch.side_effect = delayed
+                self.assertEqual(post("exception_status", **key)[0], 404)
+                self.kit.fetch.assert_called_once()
+                self.kit.fetch.side_effect = self.kit.call
+                clock.return_value += 300
+        self.assertFalse(self.provider.calls)
 
     def test_pending_cannot_outlive_the_local_deadline(self):
         with patch("time.time", return_value=int(time.time())) as clock:
