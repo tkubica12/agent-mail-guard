@@ -1,0 +1,88 @@
+name: Experimental MCP image
+
+on:
+  push:
+    branches: [tkubica12-super-guacamole]
+
+permissions: {}
+
+jobs:
+  test:
+    if: >-
+      github.repository == 'tkubica12/agent-mail-guard' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      archive: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: tkubica12/agent-approval-kit
+          ref: 0c517bdfe45f76128465412d964757ea13414c24 # v0.1.0
+          path: .build/kit
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          check-latest: true
+      - name: Verify SDK and run synthetic tests
+        run: |
+          python -IB deploy/kit.py .build/kit
+          python -m pip install --only-binary=:all: -r requirements.txt -r requirements-local.txt \
+            -r requirements-mcp.txt -r converter/requirements.txt -r .build/kit/requirements-local.txt
+          PYTHONPATH=.build/kit python -m unittest discover -s tests
+      - name: Build, test and export the same image
+        run: |
+          docker build --target mcp --platform linux/amd64 --provenance=false \
+            --label org.opencontainers.image.source=https://github.com/tkubica12/agent-mail-guard \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t guard-mcp:tested .
+          docker run --rm --network none --read-only guard-mcp:tested \
+            python -c 'import numpy, onnxruntime, tokenizers; assert "CPUExecutionProvider" in onnxruntime.get_available_providers()'
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m -i guard-mcp:tested python - < tests/test_mcp_server.py
+          docker save -o "$RUNNER_TEMP/image.tar" guard-mcp:tested
+          skopeo copy --format oci "docker-archive:$RUNNER_TEMP/image.tar" oci-archive:guard.tar
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mcp-${{ github.sha }}-${{ github.run_attempt }}
+          path: guard.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: test
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'tkubica12/agent-mail-guard' &&
+      github.ref == 'refs/heads/tkubica12-super-guacamole' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.test.outputs.archive }}
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Publish the tested OCI archive without executing it
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/tkubica12/agent-mail-guard
+          tag="experimental-mcp-$GITHUB_SHA"
+          printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --preserve-digests --digestfile digest oci-archive:guard.tar "docker://$image:$tag"
+          echo "$image:$tag@$(cat digest)" >> "$GITHUB_STEP_SUMMARY"

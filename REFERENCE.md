@@ -502,6 +502,11 @@ port routing, Host and verifiable bearer delivery, identity endpoint,
 secret/model mounts and egress before connecting a mailbox. Do not assume
 arbitrary callback routes or persistent disks.
 
+The [experimental workflow](.github/workflows/experimental-mcp.yml) only
+publishes tested Linux amd64 builds on owner pushes to its named branch as
+`ghcr.io/tkubica12/agent-mail-guard:experimental-mcp-<full-commit-sha>`.
+Use the digest from a successful publish job. No stable or `latest` tag.
+
 ## Azure Functions
 
 The [Bicep template](deploy/main.bicep) targets Linux Flex Consumption,
