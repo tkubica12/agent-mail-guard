@@ -568,7 +568,11 @@ HTTP `503` errors:
 
 Neither error means denial, `pending` or a mail provider failure. **This
 call** did not consume consent or access mail. Another collector may have
-succeeded. **Stop polling; do not automatically retry or prepare again.**
+succeeded. Only exact `503 {"error":"approval_poll_unavailable"}` is safe
+to retry as a read-only poll (waiting at least 5 seconds; `mail_reader.py`
+performs up to two automatic retries after 5 s and 8 s). **Stop polling on
+`approval_reevaluation_unavailable` and any other error; do not
+automatically retry or prepare again.**
 No `Retry-After` is sent. Do not infer this condition from other `503`
 responses. An approved archive session returns HTTP `200` with
 `{"status":"approved","grant":{...}}`, and an archive search with no matches
@@ -854,8 +858,9 @@ not `pending`. See
 further action. A bound terminal replay reads the existing status without a
 Kit call or rewriting the approval record. Reserving an active poll and
 consuming a grant still require acknowledged writes.
-The guard can recover once from a dropped connection or timeout before
-the task GET response. Before the final evaluation POST it conditionally
+The guard can retry up to twice (3 attempts total) on fresh connections
+after a dropped connection or timeout before the task GET response headers.
+Before the final evaluation POST it conditionally
 extends the same poll's reservation and reuses its connection within
 30 seconds if the service and credential match. The POST is never retried.
 Never retry the whole operation to recover a lost result.

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from http.client import HTTPException
 from pathlib import Path
 from typing import Annotated
@@ -46,6 +47,12 @@ REVIEW = ("Display user_code and the fixed verification_uri. On a separate trust
           "can open an optional Kit notification and compare codes after sign-in without retyping, "
           "or enter the code at the bookmarked site. They must check the exact operation before "
           "confirming with a passkey. Never sign in or approve for them.")
+STATUS_OPERATIONS = ("exception_status", "attachment_status")
+POLL_RETRY_DELAYS = (5.0, 8.0)
+POLL_NOTE = ("Poll only after pending. Wait at least 5 seconds after each reply. Never overlap polls. "
+             "Only exact HTTP 503 approval_poll_unavailable (read-only poll failure before evaluation or "
+             "consumption) is retried safely up to twice; stop on approval_reevaluation_unavailable, any "
+             "other error, or expiry and do not prepare again.")
 STATUS_ERRORS = {
     "approval_poll_unavailable": "Approval status temporarily unavailable.",
     "approval_reevaluation_unavailable": "Approval re-evaluation temporarily unavailable.",
@@ -67,55 +74,66 @@ def _status_error(error: HTTPError) -> str | None:
 
 
 def _call(operation: str, payload: dict) -> dict:
-    req = None
-    try:
-        base = os.environ["MAIL_GUARD_URL"].rstrip("/")
-        parts = urlsplit(base)
-        if parts.username is not None or not parts.hostname or parts.query or parts.fragment:
-            raise ValueError()
-        headers = {"Content-Type": "application/json"}
-        if "MAIL_TOKEN_FILE" in os.environ:
-            if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in {"127.0.0.1", "::1"}):
+    delays = POLL_RETRY_DELAYS if operation in STATUS_OPERATIONS else ()
+    for attempt in range(len(delays) + 1):
+        req = None
+        try:
+            base = os.environ["MAIL_GUARD_URL"].rstrip("/")
+            parts = urlsplit(base)
+            if parts.username is not None or not parts.hostname or parts.query or parts.fragment:
                 raise ValueError()
-            headers["Authorization"] = "Bearer " + Path(os.environ["MAIL_TOKEN_FILE"]).read_text("ascii").strip()
-        elif parts.scheme != "https":
-            raise ValueError()
-        elif "MAIL_GUARD_RESOURCE" in os.environ:
-            headers["Authorization"] = "Bearer " + managed_identity_token(os.environ["MAIL_GUARD_RESOURCE"])
-        req = Request(f"{base}/api/{operation}", data=json.dumps(payload).encode(), headers=headers)
-        with open_request(req, timeout=180) as response:
-            return json.load(response)
-    except HTTPError as exc:
-        if (req is not None and exc.code == 503 and operation in ("exception_status", "attachment_status")
-                and (code := _status_error(exc))):
-            raise ToolError(f"{code}: {STATUS_ERRORS[code]} "
-                            "This call did not consume the approval or access mail. "
-                            "Stop polling. Do not retry automatically or prepare again.") from None
-        if operation == "policy" and exc.code == 404:
-            raise PolicyNotFound("Policy endpoint unavailable.") from None
-        if exc.code == 422:
-            if operation in ("exception_search", "exception_read", "exception_attachment_preview"):
-                raise ToolError(f"Outside approved archive session window, budget, or policy. "
-                                f"Check {prefix}_policy or revoke the session.") from None
-            raise ToolError(f"Outside policy. Check {prefix}_policy, narrow dates or reduce limits. "
-                            "Historical requests require a separate explicit user decision.") from None
-        if operation in ("prepare_exception", "exception_status", "prepare_attachment", "attachment_status"):
-            message = {400: "Check request ID or parameters.",
-                       404: "Request unavailable.",
-                       409: "Another request is active.",
-                       429: "Rate or daily limit reached. Wait before retrying."}.get(exc.code)
-            raise ToolError(message or "Approval request failed. Do not retry automatically.") from None
-        if operation in ("exception_search", "exception_read", "exception_attachment_preview", "revoke_exception"):
-            message = {400: "Check grant_id and operation parameters.",
-                       404: "Archive session or message unavailable (expired, revoked, or not found).",
-                       429: "Mail Guard daily limit reached."}.get(exc.code)
-            raise ToolError(message or f"Archive session request failed ({exc.code}).") from None
-        message = {409: "Sync window expired. Resume a completed checkpoint or rescan.",
-                   429: "Mail Guard daily limit reached.",
-                   503: "Service temporarily unavailable. Keep the previous cursor."}.get(exc.code)
-        raise ToolError(message or f"Mail Guard request failed ({exc.code}).") from None
-    except (KeyError, OSError, ValueError, URLError):
-        raise ToolError("Mail Guard unavailable or access denied.") from None
+            headers = {"Content-Type": "application/json"}
+            if "MAIL_TOKEN_FILE" in os.environ:
+                if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in {"127.0.0.1", "::1"}):
+                    raise ValueError()
+                headers["Authorization"] = "Bearer " + Path(os.environ["MAIL_TOKEN_FILE"]).read_text("ascii").strip()
+            elif parts.scheme != "https":
+                raise ValueError()
+            elif "MAIL_GUARD_RESOURCE" in os.environ:
+                headers["Authorization"] = "Bearer " + managed_identity_token(os.environ["MAIL_GUARD_RESOURCE"])
+            req = Request(f"{base}/api/{operation}", data=json.dumps(payload).encode(), headers=headers)
+            with open_request(req, timeout=180) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if (req is not None and exc.code == 503 and operation in STATUS_OPERATIONS
+                    and (code := _status_error(exc))):
+                if code == "approval_poll_unavailable":
+                    if attempt < len(delays):
+                        time.sleep(delays[attempt])
+                        continue
+                    raise ToolError(f"{code}: {STATUS_ERRORS[code]} "
+                                    "This read-only poll did not evaluate or consume the approval or access mail. "
+                                    "Safe automatic retries were exhausted; wait at least 5 seconds before "
+                                    "polling again if still within the deadline. Do not prepare again.") from None
+                raise ToolError(f"{code}: {STATUS_ERRORS[code]} "
+                                "This call did not consume the approval or access mail. "
+                                "Stop polling. Do not retry automatically or prepare again.") from None
+            if operation == "policy" and exc.code == 404:
+                raise PolicyNotFound("Policy endpoint unavailable.") from None
+            if exc.code == 422:
+                if operation in ("exception_search", "exception_read", "exception_attachment_preview"):
+                    raise ToolError(f"Outside approved archive session window, budget, or policy. "
+                                    f"Check {prefix}_policy or revoke the session.") from None
+                raise ToolError(f"Outside policy. Check {prefix}_policy, narrow dates or reduce limits. "
+                                "Historical requests require a separate explicit user decision.") from None
+            if operation in ("prepare_exception", "exception_status", "prepare_attachment", "attachment_status"):
+                message = {400: "Check request ID or parameters.",
+                           404: "Request unavailable.",
+                           409: "Another request is active.",
+                           429: "Rate or daily limit reached. Wait before retrying."}.get(exc.code)
+                raise ToolError(message or "Approval request failed. Do not retry automatically.") from None
+            if operation in ("exception_search", "exception_read", "exception_attachment_preview", "revoke_exception"):
+                message = {400: "Check grant_id and operation parameters.",
+                           404: "Archive session or message unavailable (expired, revoked, or not found).",
+                           429: "Mail Guard daily limit reached."}.get(exc.code)
+                raise ToolError(message or f"Archive session request failed ({exc.code}).") from None
+            message = {409: "Sync window expired. Resume a completed checkpoint or rescan.",
+                       429: "Mail Guard daily limit reached.",
+                       503: "Service temporarily unavailable. Keep the previous cursor."}.get(exc.code)
+            raise ToolError(message or f"Mail Guard request failed ({exc.code}).") from None
+        except (KeyError, OSError, ValueError, URLError):
+            raise ToolError("Mail Guard unavailable or access denied.") from None
+    raise ToolError("Approval request failed. Do not retry automatically.")
 
 
 def _save_original(result, directory, limit):
@@ -219,11 +237,9 @@ def register():
         def prepare_attachment(message_id: str, attachment_id: FileId) -> dict:
             return _call("prepare_attachment", dict(message_id=message_id, attachment_id=attachment_id))
 
-        @server.tool(name=prefix + "_attachment_status")
+        @server.tool(name=prefix + "_attachment_status", description=(
+            POLL_NOTE + " Save one approved, untrusted file in the sandbox. Never execute it."))
         def attachment_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
-            """Poll only after pending. Wait at least 5 seconds after each reply. Never overlap polls. Stop on error.
-            Save one approved, untrusted file in the sandbox. Never execute it.
-            """
             return _save_original(_call("attachment_status", dict(request_id=request_id)), directory,
                                   policy["attachment_max_bytes"])
 
@@ -266,11 +282,10 @@ def register():
             max_searches=max_searches, max_reads=max_reads, max_previews=max_previews, reason=reason,
         ))
 
-    @server.tool(name=prefix + "_exception_status")
+    @server.tool(name=prefix + "_exception_status", description=(
+        POLL_NOTE + " On approval returns status='approved' and a grant object with grant_id and budgets "
+        "for archive tools."))
     def exception_status(request_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{32}$")]) -> dict:
-        """Poll only after pending. Wait at least 5 seconds after each reply. Never overlap polls. Stop on error or expiry.
-        On approval returns status='approved' and a grant object with grant_id and budgets for archive tools.
-        """
         return _call("exception_status", dict(request_id=request_id))
 
     @server.tool(name=prefix + "_exception_search", description=(

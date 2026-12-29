@@ -114,7 +114,7 @@ class Collection:
         timings = {name + "_ms": ns // 1_000_000 if ns is not None else None for name, ns in self.elapsed.items()}
         empty = (None, None, None, None)
         first_phase, first_outcome, first_ms, reused = self.attempts[0] if self.attempts else empty
-        retry_phase, retry_outcome, retry_ms, _ = self.attempts[1] if len(self.attempts) == 2 else empty
+        retry_phase, retry_outcome, retry_ms, _ = self.attempts[-1] if len(self.attempts) >= 2 else empty
         _emit(dict(event="approval.status", component="guard", stage=stage, outcome=outcome,
                    http_status=code, kit_http_status=self.kit_http_status,
                    attempts=len(self.attempts), reused=reused,

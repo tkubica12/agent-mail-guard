@@ -44,7 +44,7 @@ class Peer(BaseHTTPRequestHandler):
     def reply(self, body):
         self.server.seen.append((self.path, self.client_address, self.headers["Authorization"]))
         action = next(self.server.actions, "ok")
-        if action == "late" and self.server.stop.wait(11):
+        if action == "late" and self.server.stop.wait(10.5):
             self.close_connection = True
             return
         if action in ("stall", "partial"):
@@ -155,6 +155,55 @@ class Polling(unittest.TestCase):
         self.assertEqual(len(server.seen), 4)
         self.assertTrue(all(path == self.path for path, _, _ in server.seen))
         self.assertNotEqual(server.seen[2][1], server.seen[3][1])
+
+    def test_read_retries_up_to_three_full_attempts_and_recovers_on_third(self):
+        self.assertEqual((poll.BUDGET, poll.ATTEMPT, poll.REUSED_ATTEMPT, poll.MAX_ATTEMPTS), (38, 12, 2, 3))
+        self.assertGreaterEqual(poll.BUDGET, poll.MAX_ATTEMPTS * poll.ATTEMPT)
+        with patch.multiple(poll, ATTEMPT=0.6, BUDGET=2.0):
+            server = self.serve("stall", "stall", "ok", "ok")
+            attempts = self.get().attempts
+            self.assertEqual([attempt[:2] for attempt in attempts],
+                             [("headers", "timeout"), ("headers", "timeout"), ("done", "ok")])
+            self.assertEqual([attempt[3] for attempt in attempts], [False, False, False])
+            self.assertGreaterEqual(attempts[0][2], 500)
+            self.assertGreaterEqual(attempts[1][2], 500)
+            self.assertEqual(len({r[1] for r in server.seen}), 3)
+            self.check_reuse(True)
+            self.assertEqual(server.seen[2][1], server.seen[3][1])
+            poll.close_idle()
+
+            server = self.serve("stall", "stall", "stall")
+            attempts = self.get(PollUnavailable).attempts
+            self.assertEqual([attempt[:2] for attempt in attempts], [("headers", "timeout")] * 3)
+            self.assertEqual([attempt[3] for attempt in attempts], [False, False, False])
+            self.assertTrue(all(attempt[2] >= 500 for attempt in attempts))
+            self.assertEqual(len({r[1] for r in server.seen}), 3)
+
+        with patch.multiple(poll, REUSED_ATTEMPT=0.25, ATTEMPT=0.6, BUDGET=2.0):
+            server = self.serve("ok", "stall", "stall", "ok")
+            self.get()
+            attempts = self.get().attempts
+            self.assertEqual([attempt[:2] for attempt in attempts],
+                             [("headers", "timeout"), ("headers", "timeout"), ("done", "ok")])
+            self.assertEqual([attempt[3] for attempt in attempts], [True, False, False])
+            self.assertLess(attempts[0][2], 500)
+            self.assertGreaterEqual(attempts[1][2], 500)
+            self.assertEqual(len(server.seen), 4)
+
+    def test_reevaluate_timeout_never_retries(self):
+        with patch.multiple(poll, ATTEMPT=0.5, BUDGET=2.0):
+            for reused in (True, False):
+                with self.subTest(reused=reused):
+                    server = self.serve("ok", "stall")
+                    collection, api = self.reserved()
+                    api._call(self.path)
+                    if not reused:
+                        poll.release(collection)
+                        poll.close_idle()
+                    self.assertRaises(ReevaluationUnavailable, api._call, EVALUATE, {"check": True})
+                    self.assertEqual(len(server.posts), 1)
+                    self.assertEqual((collection.reevaluate_phase, collection.reevaluate_reused), ("headers", reused))
+                    self.assertEqual(collection.failure, "timeout")
 
     def test_two_real_timeouts_and_a_trickling_body_are_bounded_and_never_reused(self):
         self.enterContext(patch.multiple(poll, ATTEMPT=1, BUDGET=1.5))

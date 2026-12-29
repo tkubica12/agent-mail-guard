@@ -43,18 +43,22 @@ the task GET timed out or lost connectivity before final evaluation.
 exchange failed; the Kit may already have processed the POST. In both cases
 **this call** did not consume consent or access mail. Another caller may
 have collected the result. Neither error signals denial or an empty search.
-There is no `Retry-After`. **Stop polling on any error**, including `404`.
-Do not retry automatically or prepare another request.
+There is no `Retry-After`. Only exact `503 {"error":"approval_poll_unavailable"}`
+is guaranteed read-only before evaluation or consumption (`mail_reader.py`
+safely retries it up to twice after 5 s and 8 s). **Stop polling on
+`approval_reevaluation_unavailable` and any other error**, including `404`;
+do not retry automatically or prepare another request.
 
 The guard keeps at most one idle task connection per process for reuse
 within 30 seconds, only for the same service and credential. Each GET sends
 fresh authorization headers. A timeout or dropped connection before the
-response headers complete permits **one** more GET of the same task on a
-new connection. No retry on HTTP errors, invalid TLS, bad payloads or
-after headers. No redirects. The guard requires a JSON object of at most
-65,536 bytes and keeps the SDK's duplicate-key checks. A fresh connection
-gets up to 15 s. An idle connection gets 2 s so a stale socket leaves time
-for a fresh attempt. Both GET attempts and Kit identity lookup share 18 s.
+response headers complete permits up to **two** more GET attempts of the
+same task, each on a new connection (up to 3 attempts total). No retry on
+HTTP errors, invalid TLS, bad payloads or after headers. No redirects. The
+guard requires a JSON object of at most 65,536 bytes and keeps the SDK's
+duplicate-key checks. Each fresh connection gets up to 12 s. An idle
+connection gets 2 s so a stale socket leaves full time for fresh attempts.
+All GET attempts and Kit identity lookup share 38 s.
 
 After an approved GET, the guard atomically extends the reservation only
 if the stored request, caller, scope and poll timestamp still match. A
@@ -62,7 +66,7 @@ newer poll supersedes a slow one: the older caller cannot send the POST.
 The guard reserves the GET's socket for that one POST. It opens a new
 connection if the original closed, the 30-second reuse window elapsed or
 the service or credential changed.
-The POST gets a separate 15 s including identity lookup, bounded by the
+The POST gets a separate 12 s including identity lookup, bounded by the
 renewed reservation. A timeout, broken connection or Kit `500`, `502`,
 `503` or `504` here gives the re-evaluation error. **Only the GET can
 retry.** Both budgets end at request expiry. Allow additional client time
@@ -83,13 +87,14 @@ It is not proof of consent. For example, an upstream `404` gives
 `poll` / `http_error` with `kit_http_status:404`. The same public error can
 come from a caller mismatch at `reserve`, with no Kit call.
 
-`attempts` is 0, 1 or 2; `reused` describes the first GET.
-`first_` and `retry_` fields record each
-attempt's milliseconds, final phase (`queue`, `connect`, `send`, `headers`,
-`body`, `json`, `done`) and outcome (`ok`, `timeout`, `disconnect`, `tls`,
-`transport`, `http_error`, `rejected`). Unused fields are `null`. `ok` at
-this level does not verify a task or signature. `recovered` requires both a
-successful second GET and a valid result returned by the guard.
+`attempts` is 0, 1, 2 or 3; `reused` describes the first GET.
+`first_` records the initial attempt and `retry_` records the final retry
+attempt when `attempts >= 2`: milliseconds, final phase (`queue`, `connect`,
+`send`, `headers`, `body`, `json`, `done`) and outcome (`ok`, `timeout`,
+`disconnect`, `tls`, `transport`, `http_error`, `rejected`). Unused fields
+are `null`. `ok` at this level does not verify a task or signature.
+`recovered` requires both a successful retry GET and a valid result returned
+by the guard.
 
 `reevaluate_reused` records whether the POST selected this claim's GET
 connection. `reevaluate_phase` uses the same phase names as the GET. Both

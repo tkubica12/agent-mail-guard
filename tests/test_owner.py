@@ -265,7 +265,7 @@ class Owner(unittest.TestCase):
         def hold_poll():
             calls.append((request.method, request.path))
             if request.path.startswith(REQUESTS + "/"):
-                release.wait(5)
+                release.wait(3)
 
         item = self.call("prepare_exception", **REQUEST)
         path = REQUESTS + "/" + item["request_id"]
@@ -276,14 +276,44 @@ class Owner(unittest.TestCase):
                 return await session.call_tool("mail_exception_status", {"request_id": item["request_id"]})
 
         try:
-            with patch.multiple(poll, ATTEMPT=0.75, BUDGET=1.5):
-                result = asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+            with patch.multiple(poll, ATTEMPT=0.4, BUDGET=1.3):
+                result = asyncio.run(asyncio.wait_for(exercise(), timeout=30))
         finally:
             release.set()
         self.assertTrue(result.is_error)
         self.assertIn("approval_poll_unavailable:", result.content[0].text)
-        self.assertIn("Stop polling. Do not retry automatically or prepare again.", result.content[0].text)
-        self.assertEqual(calls, [("GET", path)] * 2)
+        self.assertIn("Safe automatic retries were exhausted", result.content[0].text)
+        self.assertIn("Do not prepare again.", result.content[0].text)
+        self.assertEqual(calls, [("GET", path)] * 9)
+        self.assertFalse(self.provider.calls)
+
+    def test_stdio_recovers_after_transient_poll_unavailable(self):
+        self.start_kit()
+        release = threading.Event()
+        calls = []
+
+        @self.browser.application.before_request
+        def hold_first_poll():
+            calls.append((request.method, request.path))
+            if request.path.startswith(REQUESTS + "/") and len(calls) <= 3:
+                release.wait(3)
+
+        item = self.call("prepare_exception", **REQUEST)
+        path = REQUESTS + "/" + item["request_id"]
+        calls.clear()
+
+        async def exercise():
+            async with self.stdio() as session:
+                return await session.call_tool("mail_exception_status", {"request_id": item["request_id"]})
+
+        try:
+            with patch.multiple(poll, ATTEMPT=0.3, BUDGET=1.0):
+                result = asyncio.run(asyncio.wait_for(exercise(), timeout=20))
+        finally:
+            release.set()
+        self.assertFalse(result.is_error, str(result.content))
+        self.assertEqual(json.loads(result.content[0].text), {"status": "pending"})
+        self.assertEqual(calls, [("GET", path)] * 4)
         self.assertFalse(self.provider.calls)
 
     def test_lost_final_decision_stops_stdio_without_consumption_or_another_post(self):

@@ -17,9 +17,10 @@ from urllib.parse import urlsplit
 from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import ID, loads, require
 
-BUDGET = 18
-ATTEMPT = 15
+BUDGET = 38
+ATTEMPT = 12
 REUSED_ATTEMPT = 2
+MAX_ATTEMPTS = 3
 MAX_BODY = 65536
 _workers = ThreadPoolExecutor(max_workers=4)
 _lock = Lock()
@@ -168,12 +169,12 @@ class _Exchange:
 def read(base, path, token, end, collection):
     require(re.fullmatch(REQUESTS + "/" + ID, path))
     key = _binding(base, token)
-    for retry in (False, True):
+    for index in range(MAX_ATTEMPTS):
         start = time.monotonic()
         if start >= end or time.time() >= collection.deadline:
             raise TimeoutError()
-        attempt = _Exchange(end, collection.deadline, key, None if retry else _swap(None))
-        # Leave room for a full fresh connection if an idle socket has gone stale.
+        attempt = _Exchange(end, collection.deadline, key, _swap(None) if index == 0 else None)
+        # Leave room for fresh connections if an idle socket or early attempt stalls.
         attempt.end = min(end, start + (REUSED_ATTEMPT if attempt.reused else ATTEMPT))
         outcome = "rejected"
         try:
@@ -184,9 +185,10 @@ def read(base, path, token, end, collection):
             outcome = "timeout" if timed_out else "disconnect"
             # A timeout on the final budget leaves no retry, even if the
             # platform's monotonic clock has not ticked forward yet.
-            if retry or attempt.phase not in ("connect", "send", "headers") or (timed_out and attempt.end == end):
+            if (index + 1 >= MAX_ATTEMPTS or attempt.phase not in ("connect", "send", "headers")
+                    or (timed_out and attempt.end == end)):
                 raise
-            # A single new connection, only before any final HTTP response.
+            # Fresh connection only, and only before any final HTTP response.
         except IncompleteRead:
             outcome = "disconnect"
             raise

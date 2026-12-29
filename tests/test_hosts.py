@@ -8,8 +8,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-from urllib.error import HTTPError
+from unittest.mock import call, patch
+from urllib.error import HTTPError, URLError
 
 import azure.functions as func
 from mcp import ClientSession, StdioServerParameters
@@ -237,6 +237,7 @@ class Hosts(unittest.TestCase):
     def check_status_error(self, marker):
         url = "https://guard.example.org"
         body = json.dumps({"error": marker}).encode()
+        retries_on_match = marker == "approval_poll_unavailable"
         with patch.dict(os.environ, {"MAIL_GUARD_URL": url}, clear=True):
             for operation, code, raw, match in (
                 ("exception_status", 503, body, True), ("attachment_status", 503, body, True),
@@ -247,28 +248,109 @@ class Hosts(unittest.TestCase):
                 ("exception_status", 503, b'{"extra":"private",' + body[1:], False),
                 ("exception_status", 503, body.ljust(257), False), ("exception_status", 503, body[:-1], False),
             ):
-                error = HTTPError(url + "/api/" + operation, code, "private", {}, io.BytesIO(raw))
+                def fail(*_args, _op=operation, _code=code, _raw=raw, **_kwargs):
+                    raise HTTPError(url + "/api/" + _op, _code, "private", {}, io.BytesIO(_raw))
+
                 with self.subTest(operation=operation, code=code, raw=raw), \
-                        patch.object(mail_reader, "open_request", side_effect=error) as send, \
+                        patch.object(mail_reader, "open_request", side_effect=fail) as send, \
+                        patch.object(mail_reader.time, "sleep") as sleep, \
                         self.assertRaises(mail_reader.ToolError) as raised:
                     mail_reader._call(operation, {})
-                send.assert_called_once()
+                if match and retries_on_match:
+                    self.assertEqual(send.call_count, 3)
+                    self.assertEqual(sleep.call_args_list, [call(5.0), call(8.0)])
+                    self.assertIn("Safe automatic retries were exhausted", str(raised.exception))
+                    self.assertIn("Do not prepare again.", str(raised.exception))
+                else:
+                    send.assert_called_once()
+                    sleep.assert_not_called()
+                    if match:
+                        self.assertIn("Stop polling. Do not retry automatically or prepare again.",
+                                      str(raised.exception))
                 self.assertEqual(str(raised.exception).startswith(marker + ":"), match)
-                if match:
-                    self.assertIn("Stop polling. Do not retry automatically or prepare again.", str(raised.exception))
                 self.assertNotIn("private", str(raised.exception))
             short = HTTPError(url, 503, "private", {"Content-Length": "256"}, io.BytesIO(body))
-            with patch.object(mail_reader, "open_request", side_effect=short), \
+            with patch.object(mail_reader, "open_request", side_effect=short) as send, \
+                    patch.object(mail_reader.time, "sleep") as sleep, \
                     self.assertRaises(mail_reader.ToolError) as raised:
                 mail_reader._call("exception_status", {})
+            send.assert_called_once()
+            sleep.assert_not_called()
             self.assertNotIn(marker, str(raised.exception))
             os.environ["MAIL_GUARD_RESOURCE"] = "guard"
             error = HTTPError(url, 503, "private", {}, io.BytesIO(body))
             with patch.object(mail_reader, "managed_identity_token", side_effect=error), \
-                    patch.object(mail_reader, "open_request") as send, self.assertRaises(mail_reader.ToolError) as raised:
+                    patch.object(mail_reader, "open_request") as send, \
+                    patch.object(mail_reader.time, "sleep") as sleep, \
+                    self.assertRaises(mail_reader.ToolError) as raised:
                 mail_reader._call("exception_status", {})
             send.assert_not_called()
+            sleep.assert_not_called()
             self.assertNotIn(marker, str(raised.exception))
+
+    def test_mcp_retries_only_exact_approval_poll_unavailable_and_distinguishes_poll_note(self):
+        url = "https://guard.example.org"
+        poll_body = json.dumps({"error": "approval_poll_unavailable"}).encode()
+        reeval_body = json.dumps({"error": "approval_reevaluation_unavailable"}).encode()
+
+        def poll_err(op):
+            return HTTPError(url + "/api/" + op, 503, "Service Unavailable", {}, io.BytesIO(poll_body))
+
+        def reeval_err(op):
+            return HTTPError(url + "/api/" + op, 503, "Service Unavailable", {}, io.BytesIO(reeval_body))
+
+        with patch.dict(os.environ, {"MAIL_GUARD_URL": url}, clear=True):
+            for op in ("exception_status", "attachment_status"):
+                for failures, expected_sleeps in ((1, [call(5.0)]), (2, [call(5.0), call(8.0)])):
+                    outcomes = [poll_err(op) for _ in range(failures)] + [io.BytesIO(b'{"status":"pending"}')]
+                    with self.subTest(op=op, failures=failures), \
+                            patch.object(mail_reader, "open_request", side_effect=outcomes) as send, \
+                            patch.object(mail_reader.time, "sleep") as sleep:
+                        self.assertEqual(mail_reader._call(op, {"request_id": "a" * 32}), {"status": "pending"})
+                    self.assertEqual(send.call_count, failures + 1)
+                    self.assertEqual(sleep.call_args_list, expected_sleeps)
+
+                # A retry that hits approval_reevaluation_unavailable stops immediately without a 3rd call.
+                with self.subTest(op=op, transition="reevaluation"), \
+                        patch.object(mail_reader, "open_request", side_effect=[poll_err(op), reeval_err(op)]) as send, \
+                        patch.object(mail_reader.time, "sleep") as sleep, \
+                        self.assertRaises(mail_reader.ToolError) as raised:
+                    mail_reader._call(op, {"request_id": "a" * 32})
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(sleep.call_args_list, [call(5.0)])
+                self.assertTrue(str(raised.exception).startswith("approval_reevaluation_unavailable:"))
+
+                # Transport errors and other 5xx never retry.
+                for exc in (
+                    URLError("connection reset"),
+                    TimeoutError("timed out"),
+                    HTTPError(url + "/api/" + op, 502, "Bad Gateway", {}, io.BytesIO(b'{"error":"bad"}')),
+                    HTTPError(url + "/api/" + op, 504, "Timeout", {}, io.BytesIO(b'{"error":"timeout"}')),
+                ):
+                    with self.subTest(op=op, exc=type(exc).__name__), \
+                            patch.object(mail_reader, "open_request", side_effect=exc) as send, \
+                            patch.object(mail_reader.time, "sleep") as sleep, \
+                            self.assertRaises(mail_reader.ToolError):
+                        mail_reader._call(op, {"request_id": "a" * 32})
+                    send.assert_called_once()
+                    sleep.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = dict(
+                access="read", max_age_days=90, max_results=20, max_chars=20000,
+                attachment_previews=False, attachment_originals=True, attachment_max_bytes=1024,
+                exceptions=dict(enabled=True, max_days=36500, max_minutes=60, max_searches=25,
+                                max_reads=15, max_previews=0, active_grants=[]),
+            )
+            with patch.dict(os.environ, {"MAIL_GUARD_DOWNLOAD_DIR": tmp}, clear=False), \
+                    patch.object(mail_reader, "_call", return_value=policy), \
+                    patch.object(mail_reader, "server", mail_reader.MailServer("test")):
+                mail_reader.register()
+                tools = {t.name: t.description for t in asyncio.run(mail_reader.server.list_tools())}
+            for name in (mail_reader.prefix + "_exception_status", mail_reader.prefix + "_attachment_status"):
+                self.assertIn(mail_reader.POLL_NOTE, tools[name])
+                self.assertIn("approval_poll_unavailable", tools[name])
+                self.assertIn("approval_reevaluation_unavailable", tools[name])
 
     def test_no_file_tools_from_disabled_or_inventory_only_policy(self):
         for inventory in (False, True):

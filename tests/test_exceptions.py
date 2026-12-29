@@ -275,10 +275,10 @@ class Historical(unittest.TestCase):
         private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["reason"]
         with patch("time.time", return_value=int(time.time())) as clock:
             for fault, count, stage, reason, observed, code in (
-                (TimeoutError(private), 2, "poll", "timeout", None, 503),
+                (TimeoutError(private), 3, "poll", "timeout", None, 503),
                 (URLError(TimeoutError(private)), 1, "poll", "timeout", None, 503),
-                (ConnectionResetError(private), 2, "poll", "transport", None, 503),
-                (ssl.SSLEOFError(private), 2, "poll", "transport", None, 503),
+                (ConnectionResetError(private), 3, "poll", "transport", None, 503),
+                (ssl.SSLEOFError(private), 3, "poll", "transport", None, 503),
                 (socket.gaierror(private), 1, "poll", "transport", None, 503),
                 (OSError(errno.ENETUNREACH, private), 1, "poll", "transport", None, 503),
                 (OSError(errno.EACCES, private), 1, "poll", "transport", None, 404),
@@ -301,7 +301,7 @@ class Historical(unittest.TestCase):
                 self.assertEqual(timing["attempts"], count)
                 self.assertIs(timing["recovered"], False)
                 self.assertIsNotNone(timing["first_ms"])
-                self.assertEqual(timing["retry_ms"] is not None, count == 2)
+                self.assertEqual(timing["retry_ms"] is not None, count >= 2)
                 self.assertIsNone(timing["reevaluate_ms"])
                 for value in (ORIGIN, item["user_code"], item["request_id"], self.kit.token, REQUEST["reason"]):
                     self.assertNotIn(value, str(logs.output))
@@ -393,8 +393,8 @@ class Historical(unittest.TestCase):
 
             def delayed(*args, **kwargs):
                 reply = self.kit.call(*args, **kwargs)
-                clock.return_value += 12
-                elapsed.return_value += 12
+                clock.return_value += 10
+                elapsed.return_value += 10
                 if kwargs["data"] is not None:
                     self.assertEqual(post("exception_status", **key)[0], 429)
                 return reply
@@ -596,6 +596,42 @@ class Historical(unittest.TestCase):
             self.assertEqual((event["retry_outcome"], event["recovered"]), ("ok", False))
         self.assertEqual(quota.store.read(quota.key), dict(operations=2, messages=0, bytes=size))
         self.assertEqual(self.kit.fetch.call_count, 4)
+        self.assertFalse(self.provider.calls)
+
+    def test_third_attempt_recovery_reports_telemetry_and_charges_one_poll(self):
+        item = self.prepare()
+        key = dict(request_id=item["request_id"])
+        pending = {"status": "pending"}
+        size = len(json.dumps(pending).encode())
+        self.env.update(MAIL_DAILY_BYTES=str(size), MAIL_QUOTA_DB=str(Path(self.tmp) / "quota3.sqlite"))
+        quota = configured_quota(None)
+
+        def drop_two(*args, **kwargs):
+            slot = self.kit.fetch.call_count % 3
+            if slot == 1:
+                raise TimeoutError()
+            if slot == 2:
+                raise ConnectionResetError()
+            return self.kit.call(*args, **kwargs)
+
+        self.kit.fetch.reset_mock()
+        self.kit.fetch.side_effect = drop_two
+        with patch("time.time", return_value=int(time.time())) as clock:
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("exception_status", **key), (200, pending))
+            event = self.event(logs, "total", "pending", 200, 200)
+            self.assertEqual((event["attempts"], event["first_outcome"], event["retry_phase"],
+                              event["retry_outcome"], event["recovered"]),
+                             (3, "timeout", "done", "ok", True))
+            self.assertIsNotNone(event["retry_ms"])
+            self.assertEqual(quota.store.read(quota.key), dict(operations=1, messages=0, bytes=size))
+            clock.return_value += item["interval"]
+            with self.assertLogs("guard.approval") as logs:
+                self.assertEqual(post("exception_status", **key)[0], 429)
+            event = self.event(logs, "quota", "limited", 429, 200)
+            self.assertEqual((event["attempts"], event["retry_outcome"], event["recovered"]), (3, "ok", False))
+        self.assertEqual(quota.store.read(quota.key), dict(operations=2, messages=0, bytes=size))
+        self.assertEqual(self.kit.fetch.call_count, 6)
         self.assertFalse(self.provider.calls)
 
     def test_no_implicit_request_or_broader_rights_and_disabled_blocks_all_archive_routes(self):
