@@ -38,7 +38,6 @@ FROM python:3.12-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MAIL_BIND=0.0.0.0 \
-    MAIL_PORT=8080 \
     MAIL_BACKEND=imap \
     MAIL_DETECTOR=embedded \
     MAIL_CONVERTER_PACKAGES=/opt/reader-packages \

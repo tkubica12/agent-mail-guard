@@ -77,8 +77,9 @@ param exceptionMaxPreviews int = 10
 
 var blobDataContributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
 var keyVaultSecretsUserRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
+var keyVaultName = 'kv-${take(uniqueString(resourceGroup().id, name), 12)}'
 
-var effectiveImapVaultUrl = deployKeyVault ? keyVault.properties.vaultUri : imapVaultUrl
+var effectiveImapVaultUrl = deployKeyVault ? 'https://${keyVaultName}${environment().suffixes.keyvaultDns}/' : imapVaultUrl
 var providerEnv = backend == 'gmail' ? [
   { name: 'GMAIL_GATEWAY_MCP_URL', value: gmailGatewayMcpUrl }
 ] : concat([
@@ -108,7 +109,7 @@ resource storage 'Microsoft.Storage/storageAccounts@2024-01-01' = {
   kind: 'StorageV2'
   sku: { name: 'Standard_LRS' }
   properties: {
-    publicNetworkAccess: 'SecuredByPerimeter'
+    publicNetworkAccess: 'Disabled'
     allowBlobPublicAccess: false
     allowSharedKeyAccess: false
     defaultToOAuthAuthentication: true
@@ -151,7 +152,7 @@ resource storageAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 }
 
 resource keyVault 'Microsoft.KeyVault/vaults@2024-11-01' = if (deployKeyVault) {
-  name: 'kv-${take(uniqueString(resourceGroup().id, name), 12)}'
+  name: keyVaultName
   location: location
   properties: {
     tenantId: tenant().tenantId
@@ -162,7 +163,7 @@ resource keyVault 'Microsoft.KeyVault/vaults@2024-11-01' = if (deployKeyVault) {
     enableRbacAuthorization: true
     enableSoftDelete: true
     enablePurgeProtection: true
-    publicNetworkAccess: 'SecuredByPerimeter'
+    publicNetworkAccess: 'Disabled'
     networkAcls: {
       defaultAction: 'Deny'
       bypass: 'None'
@@ -189,14 +190,12 @@ resource perimeter 'Microsoft.Network/networkSecurityPerimeters@2024-07-01' = {
 resource nspProfile 'Microsoft.Network/networkSecurityPerimeters/profiles@2024-07-01' = {
   parent: perimeter
   name: 'guard-data'
-  location: location
   properties: {}
 }
 
 resource subscriptionRule 'Microsoft.Network/networkSecurityPerimeters/profiles/accessRules@2024-07-01' = {
   parent: nspProfile
   name: 'subscription-identities'
-  location: location
   properties: {
     direction: 'Inbound'
     subscriptions: [
@@ -210,7 +209,6 @@ resource subscriptionRule 'Microsoft.Network/networkSecurityPerimeters/profiles/
 resource storageAssociation 'Microsoft.Network/networkSecurityPerimeters/resourceAssociations@2024-07-01' = {
   parent: perimeter
   name: 'storage'
-  location: location
   properties: {
     accessMode: 'Enforced'
     privateLinkResource: {
@@ -226,7 +224,6 @@ resource storageAssociation 'Microsoft.Network/networkSecurityPerimeters/resourc
 resource keyVaultAssociation 'Microsoft.Network/networkSecurityPerimeters/resourceAssociations@2024-07-01' = if (deployKeyVault) {
   parent: perimeter
   name: 'keyvault'
-  location: location
   properties: {
     accessMode: 'Enforced'
     privateLinkResource: {
@@ -363,6 +360,8 @@ resource app 'Microsoft.App/containerApps@2026-03-02-preview' = {
     trustContainer
     storageAccess
     storageAssociation
+    keyVaultAccess
+    keyVaultAssociation
   ]
 }
 
