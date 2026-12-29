@@ -17,7 +17,7 @@ from approval_kit.proof import timestamp
 
 from .approval import NotConfigured, client, trust
 from .detector import detector_mode
-from .documents import MAX_FILE, native_version, valid_id
+from .documents import MAX_FILE, converter_mode, native_version, valid_id
 from .imap import ImapBackend
 from .model import UserError
 from .query import parse_query
@@ -516,7 +516,7 @@ def _original(service, message_id, attachment_id):
     if version := native_version():
         converter = ["native", version]
     elif "MAIL_CONVERTER_PACKAGES" in os.environ:
-        converter = ["isolated", os.environ["MAIL_CONVERTER_PACKAGES"]]
+        converter = ["isolated", os.environ["MAIL_CONVERTER_PACKAGES"], converter_mode()]
     binding = digest([asdict(service.policy), describe(service.policy), os.environ["MAIL_BACKEND"],
                       os.environ["MAIL_MAILBOX_ID"], detector_mode(), converter,
                       os.getenv("MAIL_CONVERTER_RESOURCE"), msg.id, msg.subject, msg.sender, msg.date, msg.text])

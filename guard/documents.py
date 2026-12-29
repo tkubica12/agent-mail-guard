@@ -98,10 +98,29 @@ def native_version():
     if enabled == "false":
         return None
     if (enabled != "true" or not NATIVE_READER_SHA256
-            or any(key in os.environ for key in ("MAIL_CONVERTER_PACKAGES", "MAIL_CONVERTER_URL",
-                                                "MAIL_CONVERTER_RESOURCE", "MAIL_CONVERTER_TOKEN_FILE"))):
+            or any(key in os.environ for key in ("MAIL_CONVERTER_PACKAGES", "MAIL_CONVERTER_MODE",
+                                                "MAIL_CONVERTER_URL", "MAIL_CONVERTER_RESOURCE",
+                                                "MAIL_CONVERTER_TOKEN_FILE"))):
         raise ValueError("Native conversion requires a dedicated reader build and no other converter")
     return NATIVE_READER_SHA256
+
+
+def converter_mode() -> str | None:
+    raw = os.getenv("MAIL_CONVERTER_MODE")
+    if raw is not None:
+        normalized = raw.strip().lower()
+        if normalized not in ("contained", "subprocess", "unshare"):
+            raise ValueError("Unsupported MAIL_CONVERTER_MODE")
+        if "MAIL_CONVERTER_PACKAGES" not in os.environ:
+            raise ValueError("MAIL_CONVERTER_MODE requires MAIL_CONVERTER_PACKAGES")
+        return "contained" if normalized in ("contained", "subprocess") else "unshare"
+    if "MAIL_CONVERTER_PACKAGES" in os.environ:
+        packages = Path(os.environ["MAIL_CONVERTER_PACKAGES"])
+        bpf = Path(__file__).resolve().parents[1] / "converter" / "allow.bpf"
+        if packages == Path("/opt/reader-packages") and bpf.is_file():
+            return "contained"
+        return "unshare"
+    return None
 
 
 def convert(raw, kind, member):
@@ -113,6 +132,7 @@ def convert(raw, kind, member):
         if any(key in os.environ for key in ("MAIL_CONVERTER_URL", "MAIL_CONVERTER_RESOURCE",
                                               "MAIL_CONVERTER_TOKEN_FILE", "FUNCTIONS_WORKER_RUNTIME", "WEBSITE_HOSTNAME")):
             raise ValueError("Configure exactly one supported converter")
+        mode = converter_mode()
         packages = Path(os.environ["MAIL_CONVERTER_PACKAGES"])
         if not packages.is_absolute() or packages.resolve(strict=True) != packages:
             raise ValueError("Use an absolute, dedicated reader directory")
@@ -124,6 +144,9 @@ def convert(raw, kind, member):
         if (packages.name in ("site-packages", "dist-packages") or any(p.is_relative_to(packages) for p in protected)
                 or not all((packages / module / "__init__.py").is_file() for module in ("defusedxml", "pdfplumber"))):
             raise ValueError("Use a reader-only dependency directory")
+        if mode == "contained":
+            from converter.subprocess_reader import isolated
+            return isolated(raw, kind, member, packages)
         from converter.serve import isolated
         return json.loads(isolated(raw, kind, member, packages))
 

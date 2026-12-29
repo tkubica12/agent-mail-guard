@@ -89,6 +89,16 @@ def xml(data):
     return fromstring(data, forbid_dtd=True)
 
 
+def _allowed_external_rel(kind, link):
+    if kind != "docx" or link.get("TargetMode") != "External":
+        return False
+    rel_type = link.get("Type") or ""
+    target = (link.get("Target") or "").strip()
+    return (rel_type.endswith("/hyperlink")
+            and bool(re.match(r"^(?:https?://|mailto:)", target, re.I))
+            and not re.search(r"[\x00-\x1f\x7f]", target))
+
+
 def office_parts(raw, kind, budget):
     files = budget.unpack(raw, True)
     main = "word/document.xml" if kind == "docx" else "xl/workbook.xml"
@@ -104,29 +114,98 @@ def office_parts(raw, kind, budget):
             part in lower for part in ("vbaproject", "/activex/", "/embeddings/", "/externallinks/")), "unsupported")
         if lower.endswith(".rels"):
             for link in xml(data):
-                require(link.get("TargetMode", "Internal") == "Internal"
-                        and not re.search(r"^(?:\w+:|//)", link.get("Target", "")), "unsupported")
+                mode = link.get("TargetMode", "Internal")
+                target = link.get("Target", "")
+                if mode == "Internal":
+                    require(not re.search(r"^(?:\w+:|//)", target), "unsupported")
+                else:
+                    require(_allowed_external_rel(kind, link), "unsupported")
     return files, xml(files[main])
+
+
+def _toggle_on(node, w):
+    value = node.get(w + "val")
+    return value is None or value.lower() not in ("0", "false", "off")
+
+
+def _rpr_hidden(rpr, w):
+    if rpr is None:
+        return None
+    hidden = None
+    for tag in (w + "vanish", w + "webHidden", w + "specVanish"):
+        node = rpr.find(tag)
+        if node is not None:
+            if _toggle_on(node, w):
+                return True
+            hidden = False
+    return hidden
+
+
+def _vanish_styles(styles, w):
+    explicit, parents = {}, {}
+    for style in styles.findall(w + "style"):
+        style_id = style.get(w + "styleId")
+        if not style_id:
+            continue
+        explicit[style_id] = _rpr_hidden(style.find(w + "rPr"), w)
+        based = style.find(w + "basedOn")
+        if based is not None and based.get(w + "val"):
+            parents[style_id] = based.get(w + "val")
+
+    def is_hidden(style_id, seen=None):
+        state = explicit.get(style_id)
+        if state is not None:
+            return state
+        parent = parents.get(style_id)
+        if not parent:
+            return False
+        seen = set() if seen is None else seen
+        if style_id in seen:
+            return False
+        seen.add(style_id)
+        return is_hidden(parent, seen)
+
+    default_hidden = _rpr_hidden(styles.find(f"{w}docDefaults/{w}rPrDefault/{w}rPr"), w) is True
+    return {sid for sid in explicit if is_hidden(sid)}, default_hidden
 
 
 def word(raw, budget):
     files, doc = office_parts(raw, "docx", budget)
     w = WORD
     require(doc.tag == w + "document")
-    if "word/styles.xml" in files:
-        styles = xml(files["word/styles.xml"])
-        require(not any(n.tag in (w+"vanish", w+"webHidden") for n in styles.iter()), "unsupported")
+    vanish_styles, default_hidden = _vanish_styles(xml(files["word/styles.xml"]), w) if "word/styles.xml" in files else (set(), False)
+
+    def hidden_run(run):
+        for node in run.iter():
+            if node.tag in (w + "vanish", w + "webHidden", w + "specVanish") and _toggle_on(node, w):
+                return True
+        rstyle = run.find(w + "rPr/" + w + "rStyle")
+        if rstyle is not None and rstyle.get(w + "val") in vanish_styles:
+            return True
+        return False
 
     def paragraph(node):
+        pstyle = node.find(w + "pPr/" + w + "pStyle")
+        if default_hidden or (pstyle is not None and pstyle.get(w + "val") in vanish_styles):
+            return ""
         parts = []
-        for run in node.findall(w+"r"):
-            if any(n.tag in (w+"vanish", w+"webHidden", w+"specVanish") for n in run.iter()):
-                continue
+
+        def collect(run):
+            if hidden_run(run):
+                return
             for child in run:
-                if child.tag == w+"t":
+                if child.tag == w + "t":
                     parts.append(child.text or "")
-                elif child.tag in (w+"tab", w+"br", w+"cr"):
+                elif child.tag in (w + "tab", w + "br", w + "cr"):
                     parts.append(" ")
+
+        for child in node:
+            if child.tag == w + "r":
+                collect(child)
+            elif child.tag == w + "hyperlink":
+                for sub in child:
+                    if sub.tag == w + "r":
+                        collect(sub)
         return "".join(parts).strip()
 
     blocks = []
@@ -258,32 +337,55 @@ def separated(raw, budget):
 def pdf(raw, budget):
     import pdfplumber
     from pdfminer.pdfinterp import PDFPageInterpreter
+    from pdfminer.pdftypes import dict_value
     from pdfplumber.page import PDFPageAggregatorWithMarkedContent
 
     class VisibleText(PDFPageInterpreter):
+        def __init__(self, rsrcmgr, device, *, skip_invisible=True):
+            super().__init__(rsrcmgr, device)
+            self.skip_invisible = skip_invisible
+            self.saw_invisible = False
+
         def do_Tr(self, mode):
-            require(mode in (0, 1, 2), "unsupported")
+            require(type(mode) is int and mode in (0, 1, 2, 3), "unsupported")
             super().do_Tr(mode)
+
+        def do_TJ(self, seq):
+            if self.textstate.render == 3:
+                self.saw_invisible = True
+                if self.skip_invisible:
+                    return
+            super().do_TJ(seq)
 
     require(raw.startswith(b"%PDF-") and raw.rstrip().endswith(b"%%EOF"))
     blocks = []
     with pdfplumber.open(io.BytesIO(raw)) as doc:
         require(not doc.doc.encryption, "encrypted")
-        require(not {"OCProperties", "OpenAction", "AA", "AcroForm", "Collection", "AF"}.intersection(doc.doc.catalog),
+        require(not {"OpenAction", "AA", "Collection", "AF", "EmbeddedFiles", "JavaScript"}.intersection(doc.doc.catalog),
                 "unsupported")
         require(not zipfile.is_zipfile(io.BytesIO(raw)), "unsupported")
         if "Names" in doc.doc.catalog:
-            from pdfminer.pdftypes import dict_value
             require(not {"EmbeddedFiles", "JavaScript"}.intersection(dict_value(doc.doc.catalog["Names"])), "unsupported")
         require(len(doc.pages) <= MAX_PAGES, "limit")
         for page in doc.pages:
+            require("AA" not in page.page_obj.attrs, "unsupported")
             device = PDFPageAggregatorWithMarkedContent(doc.rsrcmgr, pageno=page.page_number)
-            VisibleText(doc.rsrcmgr, device).process_page(page.page_obj)
+            interpreter = VisibleText(doc.rsrcmgr, device, skip_invisible=True)
+            interpreter.process_page(page.page_obj)
             page._layout = device.get_result()
             visible = page.filter(lambda obj: obj["object_type"] == "char" and obj["size"] > 0
                                   and obj["non_stroking_color"] not in ((1, 1, 1), (1,), 1)
                                   and 0 <= obj["x0"] < page.width and 0 <= obj["top"] < page.height)
             text = visible.extract_text().strip()
+            if not text and interpreter.saw_invisible:
+                # Pure OCR scan layer (no visible Tr=0/1/2 text on page); full guard screening still applies.
+                page.flush_cache()
+                ocr_device = PDFPageAggregatorWithMarkedContent(doc.rsrcmgr, pageno=page.page_number)
+                VisibleText(doc.rsrcmgr, ocr_device, skip_invisible=False).process_page(page.page_obj)
+                page._layout = ocr_device.get_result()
+                ocr = page.filter(lambda obj: obj["object_type"] == "char" and obj["size"] > 0
+                                  and 0 <= obj["x0"] < page.width and 0 <= obj["top"] < page.height)
+                text = ocr.extract_text().strip()
             require(text and "(cid:" not in text, "no_text")
             blocks.append(["page", budget.text(text)])
             page.close()

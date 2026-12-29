@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 from waitress import create_server
 
-from converter import extract, serve
+from converter import extract, serve, subprocess_reader
 from guard import documents, native_reader
 from guard.gmail import GmailBackend
 from guard.http import dispatch
@@ -75,15 +75,15 @@ def workbook():
           </sheetData><mergeCells><mergeCell ref="A2:C2"/></mergeCells></worksheet>'''})
 
 
-def pdf(*pages):
-    objects = ["<< /Type /Catalog /Pages 2 0 R >>",
+def pdf(*pages, catalog_extra="", page_extra="", raw_streams=None):
+    stream_bodies = raw_streams if raw_streams is not None else [f"BT /F1 12 Tf 32 700 Td ({text}) Tj ET" for text in pages]
+    objects = [f"<< /Type /Catalog /Pages 2 0 R {catalog_extra} >>",
                "<< /Type /Pages /Count %d /Kids [%s] >>" % (
-                   len(pages), " ".join(f"{4+i*2} 0 R" for i in range(len(pages)))),
+                   len(stream_bodies), " ".join(f"{4+i*2} 0 R" for i in range(len(stream_bodies)))),
                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
-    for i, text in enumerate(pages):
+    for i, body in enumerate(stream_bodies):
         objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] "
-                       "/Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>" % (5 + 2*i))
-        body = f"BT /F1 12 Tf 32 700 Td ({text}) Tj ET"
+                       "/Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R %s >>" % (5 + 2*i, page_extra))
         objects.append(f"<< /Length {len(body)} >>\nstream\n{body}\nendstream")
     raw = "%PDF-1.7\n"
     xref = f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n"
@@ -196,6 +196,134 @@ class Documents(unittest.TestCase):
         result = self.preview("parcel.csv", f"Tracking,PIN,Card\nT71309,{PAN[:4]},{PAN}".encode())
         self.assertNotIn(PAN[4:], str(result))
         self.assertIn("T71309", str(result))
+
+    def test_signed_and_layered_pdf_and_tr3_handling(self):
+        # Digitally signed and layered PDFs (/AcroForm + /OCProperties) extract visible page text.
+        signed = pdf("Faktura NOVORENT 2026-001", catalog_extra="/AcroForm << /Fields [] /SigFlags 3 >> /OCProperties << /OCGs [] >>")
+        result = self.preview("signed.pdf", signed)
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("Faktura NOVORENT 2026-001", result["markdown"])
+
+        # Normal page with Tr=3 signature stamp or invisible text ignores Tr=3 characters.
+        mixed = pdf(raw_streams=[
+            "BT /F1 12 Tf 32 700 Td 0 Tr (Visible invoice 400 CZK) Tj "
+            "32 680 Td 3 Tr (Hidden signature stamp secret) Tj 0 Tr ET"
+        ])
+        result = self.preview("mixed.pdf", mixed)
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("Visible invoice 400 CZK", result["markdown"])
+        self.assertNotIn("Hidden signature stamp secret", result["markdown"])
+
+        # Pure OCR scanned page (only Tr=3 text) extracts text and still runs full screening/redaction/detector.
+        detector = Mock()
+        detector.attack.return_value = False
+        ocr = pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 3 Tr (OCR Parcel Tracking TR97381 PIN: 459133) Tj ET"])
+        result = self.preview("ocr.pdf", ocr, detector=detector)
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("TR97381", result["markdown"])
+        self.assertNotIn("459133", str(result))
+        self.assertIn("pickup_note", result)
+        detector.attack.assert_called()
+
+        detector.attack.side_effect = lambda text: "TR97381" in text
+        blocked_ocr = self.preview("ocr.pdf", ocr, detector=detector)
+        self.assertEqual(blocked_ocr["status"], "withheld")
+        self.assertEqual(blocked_ocr["security_category"], "document_attack")
+
+        ocr_reset = pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 3 Tr (Reset your password now) Tj ET"])
+        self.assertEqual(self.preview("ocr_reset.pdf", ocr_reset)["security_category"], "password_reset")
+
+        # Dangerous PDF features remain strictly blocked.
+        for name, bad in (
+            ("openaction", pdf("ok", catalog_extra="/OpenAction << /S /JavaScript /JS (app.alert(1)) >>")),
+            ("catalog_aa", pdf("ok", catalog_extra="/AA << /WC << /S /JavaScript /JS (1) >> >>")),
+            ("page_aa", pdf("ok", page_extra="/AA << /O << /S /JavaScript /JS (1) >> >>")),
+            ("names_js", pdf("ok", catalog_extra="/Names << /JavaScript << /Names [] >> >>")),
+            ("names_embedded", pdf("ok", catalog_extra="/Names << /EmbeddedFiles << /Names [] >> >>")),
+            ("collection", pdf("ok", catalog_extra="/Collection << >>")),
+            ("af", pdf("ok", catalog_extra="/AF []")),
+            ("tr7", pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 7 Tr (clipped) Tj ET"])),
+        ):
+            with self.subTest(case=name):
+                res = self.preview(name + ".pdf", bad)
+                self.assertEqual(res["status"], "unsupported")
+
+    def test_docx_external_hyperlinks_and_styles_vanish_handling(self):
+        w = extract.WORD[1:-1]
+        r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rels = f'''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="{r}/hyperlink" Target="https://novorent.example.cz/invoice?secret=1" TargetMode="External"/>
+          <Relationship Id="rId2" Type="{r}/hyperlink" Target="http://novorent.example.cz/terms" TargetMode="External"/>
+          <Relationship Id="rId3" Type="{r}/hyperlink" Target="mailto:billing@novorent.example.cz" TargetMode="External"/>
+        </Relationships>'''
+        styles = f'''<w:styles xmlns:w="{w}">
+          <w:style w:type="character" w:styleId="HiddenBase"><w:rPr><w:vanish/></w:rPr></w:style>
+          <w:style w:type="character" w:styleId="HiddenChild"><w:basedOn w:val="HiddenBase"/></w:style>
+          <w:style w:type="paragraph" w:styleId="HiddenPara"><w:rPr><w:webHidden/></w:rPr></w:style>
+          <w:style w:type="character" w:styleId="VisibleOverride"><w:basedOn w:val="HiddenBase"/><w:rPr><w:vanish w:val="0"/></w:rPr></w:style>
+        </w:styles>'''
+        doc_xml = f'''<w:document xmlns:w="{w}" xmlns:r="{r}"><w:body>
+          <w:p>
+            <w:r><w:t>Contract with </w:t></w:r>
+            <w:hyperlink r:id="rId1">
+              <w:r><w:t>NOVORENT Portal</w:t></w:r>
+              <w:r><w:rPr><w:vanish/></w:rPr><w:t>link-hidden</w:t></w:r>
+            </w:hyperlink>
+            <w:r><w:t> and </w:t></w:r>
+            <w:hyperlink r:id="rId3"><w:r><w:t>billing desk</w:t></w:r></w:hyperlink>
+          </w:p>
+          <w:p>
+            <w:r><w:t>Visible line </w:t></w:r>
+            <w:r><w:rPr><w:rStyle w:val="HiddenBase"/></w:rPr><w:t>style-hidden-1</w:t></w:r>
+            <w:r><w:rPr><w:rStyle w:val="HiddenChild"/></w:rPr><w:t>style-hidden-2</w:t></w:r>
+            <w:r><w:rPr><w:specVanish/></w:rPr><w:t>spec-hidden</w:t></w:r>
+            <w:r><w:rPr><w:rStyle w:val="VisibleOverride"/></w:rPr><w:t>visible-override</w:t></w:r>
+          </w:p>
+          <w:p><w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr><w:r><w:t>para-hidden</w:t></w:r></w:p>
+        </w:body></w:document>'''
+        good_docx = office("docx", {
+            "word/document.xml": doc_xml,
+            "word/styles.xml": styles,
+            "word/_rels/document.xml.rels": rels,
+        })
+        result = self.preview("novorent.docx", good_docx)
+        self.assertEqual(result["status"], "ok")
+        md = result["markdown"]
+        self.assertIn("Contract with NOVORENT Portal and billing desk", md)
+        self.assertIn("Visible line visible-override", md)
+        for forbidden in ("novorent.example.cz", "secret=1", "billing@novorent.example.cz",
+                          "link-hidden", "style-hidden-1", "style-hidden-2", "spec-hidden", "para-hidden"):
+            self.assertNotIn(forbidden, md)
+
+        # Non-hyperlink external relationships and non-HTTP(S)/mailto schemes remain strictly blocked.
+        bad_rels = [
+            f'<Relationships><Relationship Id="r1" Type="{r}/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="External"/></Relationships>',
+            f'<Relationships><Relationship Id="r1" Type="{r}/image" Target="https://evil.example/px.png" TargetMode="External"/></Relationships>',
+            f'<Relationships><Relationship Id="r1" Type="{r}/oleObject" Target="https://evil.example/o.bin" TargetMode="External"/></Relationships>',
+            f'<Relationships><Relationship Id="r1" Type="{r}/hyperlink" Target="file:///etc/passwd" TargetMode="External"/></Relationships>',
+            f'<Relationships><Relationship Id="r1" Type="{r}/hyperlink" Target="javascript:alert(1)" TargetMode="External"/></Relationships>',
+            f'<Relationships><Relationship Id="r1" Type="{r}/hyperlink" Target="//evil.example/share" TargetMode="External"/></Relationships>',
+            '<Relationships><Relationship Id="r1" Target="https://evil.example" TargetMode="External"/></Relationships>',
+        ]
+        for idx, rel in enumerate(bad_rels):
+            with self.subTest(bad_rel=idx):
+                self.assertEqual(self.preview("bad.docx", word(**{"word/_rels/document.xml.rels": rel}))["status"], "unsupported")
+
+        # Macros, activeX, embeddings, externalLinks remain strictly blocked.
+        for bad_part in ("word/vbaProject.bin", "word/activeX/activeX1.xml", "word/embeddings/item.xml",
+                         "word/externalLinks/link1.xml"):
+            with self.subTest(bad_part=bad_part):
+                self.assertEqual(self.preview("bad.docx", word(**{bad_part: "<x/>"}))["status"], "unsupported")
+
+        # XLSX external hyperlinks stay blocked.
+        xlsx_ext = f'<Relationships><Relationship Id="r1" Type="{r}/hyperlink" Target="https://example.org" TargetMode="External"/></Relationships>'
+        bad_xlsx = office("xlsx", {
+            "xl/workbook.xml": f'<workbook xmlns="{extract.SHEET[1:-1]}" xmlns:r="{extract.REL[1:-3]}"><sheets><sheet name="S" r:id="one"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="one" Target="worksheets/sheet1.xml"/></Relationships>',
+            "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{extract.SHEET[1:-1]}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>',
+            "xl/worksheets/_rels/sheet1.xml.rels": xlsx_ext,
+        })
+        self.assertEqual(self.preview("bad.xlsx", bad_xlsx)["status"], "unsupported")
 
     def test_invalid_and_bounded_formats(self):
         link = zipfile.ZipInfo("links")
@@ -325,6 +453,36 @@ with patch("subprocess.Popen", side_effect=AssertionError("Unexpected launch")):
         path.write_bytes(original)
 """], cwd=root, env={"LC_ALL": "C.UTF-8", "MAIL_CONVERTER_NATIVE": "true", "WEBSITE_HOSTNAME": "example.org"},
                            input=json.dumps(cases).encode(), timeout=120, check=True)
+
+    def test_contained_converter_mode_dispatch_and_validation(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True), \
+                patch("guard.documents.open_request") as send, \
+                patch.object(serve, "isolated") as unshare_launch, \
+                patch.object(subprocess_reader, "isolated") as contained_launch:
+            packages = Path(temp).resolve()
+            for module in ("defusedxml", "pdfplumber"):
+                (packages / module).mkdir()
+                (packages / module / "__init__.py").touch()
+            os.environ["MAIL_CONVERTER_PACKAGES"] = str(packages)
+            for mode_val in ("contained", "subprocess"):
+                os.environ["MAIL_CONVERTER_MODE"] = mode_val
+                contained_launch.reset_mock()
+                contained_launch.return_value = parsed(CSV, "csv", -1)
+                guard = sample_guard(("bill.csv", CSV))
+                key = guard.read("test")["attachments"][0]["attachment_id"]
+                self.assertIn("Čaj", str(guard.attachment_preview("test", key)))
+                contained_launch.assert_called_once_with(CSV, "csv", -1, packages)
+            unshare_launch.assert_not_called()
+            send.assert_not_called()
+
+            # Invalid mode or mode without packages fails closed.
+            os.environ["MAIL_CONVERTER_MODE"] = "bogus"
+            self.assertRaises(ValueError, documents.converter_mode)
+            os.environ["MAIL_ATTACHMENT_PREVIEWS"] = "true"
+            self.assertEqual(post("policy")[0], 503)
+            os.environ["MAIL_CONVERTER_MODE"] = "contained"
+            del os.environ["MAIL_CONVERTER_PACKAGES"]
+            self.assertRaises(ValueError, documents.converter_mode)
 
     def test_direct_reader_never_switches_to_http_or_parses_on_failure(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True), \

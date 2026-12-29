@@ -386,15 +386,30 @@ def _imap_date(day) -> str:
     return f"{day.day:02d}-{MONTHS[day.month - 1]}-{day.year:04d}"
 
 
+def _imap_secret(key: str) -> str:
+    if key in os.environ:
+        return os.environ[key]
+    if key + "_FILE" in os.environ:
+        from pathlib import Path
+        return Path(os.environ[key + "_FILE"]).read_text(encoding="utf-8").rstrip("\r\n")
+    raise KeyError(key)
+
+
 class ImapBackend:
     @contextmanager
     def _connect(self):
-        vault = os.getenv("KEY_VAULT_URI")
+        vault_url = os.getenv("IMAP_VAULT_URL", "").strip()
+        legacy_vault = os.getenv("KEY_VAULT_URI", "").strip()
+        if vault_url and legacy_vault and vault_url.rstrip("/") != legacy_vault.rstrip("/"):
+            raise ValueError("Conflicting IMAP vault configuration")
+        vault = vault_url or legacy_vault
         if vault:
-            user = key_vault_secret(vault, os.getenv("IMAP_USER_SECRET", "imap-user"))
-            password = key_vault_secret(vault, os.getenv("IMAP_PASSWORD_SECRET", "imap-password"))
+            user_secret = os.getenv("IMAP_USER_SECRET_NAME") or os.getenv("IMAP_USER_SECRET") or "imap-user"
+            password_secret = os.getenv("IMAP_PASSWORD_SECRET_NAME") or os.getenv("IMAP_PASSWORD_SECRET") or "imap-password"
+            user = key_vault_secret(vault, user_secret)
+            password = key_vault_secret(vault, password_secret)
         else:
-            user, password = os.environ["IMAP_USER"], os.environ["IMAP_PASSWORD"]
+            user, password = _imap_secret("IMAP_USER"), _imap_secret("IMAP_PASSWORD")
         if not user or not password:
             raise ValueError("Missing IMAP credentials")
         with ReadOnlyIMAP(os.environ["IMAP_HOST"], int(os.getenv("IMAP_PORT", "993")),

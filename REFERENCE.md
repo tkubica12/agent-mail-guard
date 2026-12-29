@@ -1,7 +1,7 @@
 # Agent Mail Guard reference
 
 [Overview and demo](README.md) · [Policy](#policy) · [Attachments](#attachments) · [Local IMAP](#local-imap) ·
-[Azure Functions](#azure-functions) · [HTTP API](#http-api) · [MCP](#mcp) ·
+[Azure Container Apps Express](#azure-container-apps-express) · [Azure Functions](#azure-functions) · [HTTP API](#http-api) · [MCP](#mcp) ·
 [Sync](#sync) · [Quotas](#quotas) · [Horizon](#horizon) ·
 [Historical access](#historical-access) · [Development](#development)
 
@@ -141,8 +141,17 @@ then checks the returned text, names and tables against the local policy and
 configured detector before truncation. `status: "ok"` includes `name` and
 `format`, plus one of:
 
-- `markdown`: numbered text PDF pages (up to 40; a page without usable text
-  stops conversion), or DOCX body paragraphs, headings and simple tables.
+- `markdown`: numbered text PDF pages (up to 40; digitally signed and layered
+  PDFs with `/AcroForm` and `/OCProperties` are read for visible page text
+  while ignoring form/signature fields and `Tr=3` stamps; pure `Tr=3` OCR
+  pages with no visible text still run through full screening, redaction and
+  detection; `JavaScript`, `OpenAction`, `AA`, `EmbeddedFiles`, `Collection`,
+  `AF`, encryption and ZIP polyglots stay blocked), or DOCX body paragraphs,
+  headings and simple tables (visible text of `http://`, `https://` and
+  `mailto:` hyperlinks is kept without emitting target URLs; hidden runs and
+  vanish `rStyle`/`pStyle` references are dropped without rejecting standard
+  `word/styles.xml`; macros, `vbaProject`, `/activeX/`, `/embeddings/`,
+  `/externalLinks/` and non-hyperlink external relationships stay blocked).
 - `sheets`: named worksheets with a populated `range`. Rectangles use `rows`
   of strings, including headers. Sparse or merged regions use `cells` such as
   `[["A2","Tea"],["C4","[cached] 56"]]` and `merges` such as `["A2:C2"]`.
@@ -269,13 +278,33 @@ limit.
 
 ### Converter host
 
-Choose **one** mode. Each conversion starts a new process, never a document
-parser in the guard process. Use an unprivileged Linux x86-64 service user,
-working user namespaces, `/usr/bin/unshare`, `/dev/shm` and a clean CPython
-3.12 runtime. Keep the interpreter, system libraries, reader code and reader
-dependency tree immutable and free of secrets, mail, other data and writable
-mounts. Never grant extra privileges or disable host protections to make the
-reader run. There is **no fallback** to another mode or an ordinary subprocess.
+Choose **one** mode. Each conversion starts a fresh single-use process, never
+a document parser in the guard process. Keep the interpreter, system libraries,
+reader code and reader dependency tree immutable and free of secrets, mail,
+other data and writable mounts. Never grant extra privileges or disable host
+protections to make the reader run. There is **no fallback** to another mode
+or an ordinary subprocess.
+
+#### Contained container reader (`MAIL_CONVERTER_MODE=contained`)
+
+The unified GHCR image installs hash-locked reader dependencies into
+`/opt/reader-packages` (outside main `site-packages`) and compiles the pinned
+seccomp allowlist (`converter/allow.bpf`). It sets
+`MAIL_CONVERTER_PACKAGES=/opt/reader-packages` and
+`MAIL_CONVERTER_MODE=contained` (also accepts `subprocess`) so attachment
+previews work inside unprivileged read-only containers (`USER 10001`,
+`--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`) and
+Azure Container Apps Express without requiring `/usr/bin/unshare`.
+
+For each document, [subprocess_reader.py](converter/subprocess_reader.py)
+starts a disposable `python -IBS -X utf8` child with an empty environment
+(`LC_ALL=C.UTF-8`, no tokens or managed identity variables), `close_fds=True`,
+stdin/stdout pipes only, strict rlimits (`384 MiB` AS, `8 s` CPU, `1 MiB`
+FSIZE, `0` core, `32` NOFILE), `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`,
+preloaded parsers, closed descriptors `>= 2` and the SHA-256-verified
+`allow.bpf` seccomp filter blocking sockets, file access, `execve` and `fork`.
+Untrusted bytes are sent only after the child verifies denials and writes
+`READY`. `MAIL_CONVERTER_PACKAGES` remains prohibited on Azure Functions.
 
 #### Native Functions reader
 
@@ -357,11 +386,12 @@ the separate broker if you need a separate machine boundary. Allow for up
 to two readers (384 MiB of virtual address space each) per guard process
 in addition to the guard, classifier and message buffers.
 
-`docker build --target local-reader -t agent-mail-guard-reader .` adds the
-reader to the image. The container runtime must then permit every isolation
-step without extra privileges; many default profiles do not, and conversions
-fail closed. `MAIL_CONVERTER_PACKAGES` is prohibited on Functions, including
-in the native build. Use the native option above or an external gateway there.
+The unified container image (`Dockerfile`, target `guard`) already bundles
+`/opt/reader-packages` with `MAIL_CONVERTER_MODE=contained` and Horizon Labs
+ONNX. On hosts with working user namespaces, `MAIL_CONVERTER_MODE=unshare`
+retains the `unshare`/`chroot` path. `MAIL_CONVERTER_PACKAGES` is prohibited
+on Functions, including in the native build. Use the native option above or an
+external gateway there.
 
 **Separate broker.** Run [the broker](converter/serve.py) on a dedicated
 host without mail credentials, cloud identity or agent access. Keep its
@@ -427,8 +457,14 @@ docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
 ```
 
 Without Docker, install `requirements-local.txt` on Python 3.12, set those
-file paths, `MAIL_BACKEND=imap` and `IMAP_HOST`, then run `python local_server.py`.
-The server listens on `MAIL_BIND` (default `127.0.0.1`), `MAIL_PORT` (default 8080). It checks
+file paths (or direct `MAIL_TOKEN`, `IMAP_USER`, `IMAP_PASSWORD`,
+`MAIL_APPROVAL_API_TOKEN`, `MAIL_APPROVAL_SITE_TOKEN` environment variables),
+`MAIL_BACKEND=imap` and `IMAP_HOST`, then run `python local_server.py`.
+`MAIL_GUARD_MODE` defaults to `local` unless `MAIL_GUARD_MODE=azure` or
+`WEBSITE_HOSTNAME` is set. The server listens on `MAIL_BIND` (default
+`127.0.0.1` locally, `0.0.0.0` in Azure mode and Docker), `MAIL_PORT` or
+`PORT` (default `8080`, `MAIL_THREADS` default `8`). `GET /healthz` returns
+`200 {"status":"ok"}` without authentication or external I/O. It checks
 `Authorization: Bearer <token>` on every mail request and ignores identity
 headers. The optional [owner channel](#owner-site-setup) uses a different
 automatically generated token and only accepts loopback connections.
@@ -438,8 +474,10 @@ clients; never expose plaintext HTTP to the network.
 IMAP uses trusted TLS on `IMAP_PORT` (default 993), LOGIN, EXAMINE, UID SEARCH
 and UID FETCH with BODY.PEEK. For Seznam, enable IMAP and use an application
 password where required. Protect it even on a read-only host: it may allow
-writes elsewhere. Securely injected `IMAP_USER` and `IMAP_PASSWORD` or
-[Key Vault](#azure-functions) are alternatives to the two mailbox files.
+writes elsewhere. Securely injected `IMAP_USER` and `IMAP_PASSWORD`,
+`*_FILE` paths or Key Vault (`IMAP_VAULT_URL` + `IMAP_USER_SECRET_NAME` /
+`IMAP_PASSWORD_SECRET_NAME`, or legacy `KEY_VAULT_URI` + `IMAP_USER_SECRET` /
+`IMAP_PASSWORD_SECRET`) are supported.
 
 **IMAP queries:** up to 64 terms. Use `from:`, `to:`, `cc:`, `bcc:`, `subject:`,
 free text, `"phrase"`, `-term`, `AND`, `OR`, `(from:a OR to:a)`, `subject:(one OR two)`,
@@ -453,6 +491,38 @@ decoded locally.
 Recent UIDs per folder are sorted by internal date. Search pages use offsets,
 not snapshots. Attachment filtering happens after pagination. Messages over
 40 MiB are withheld; the 64 MiB page budget can shorten a search.
+
+## Azure Container Apps Express
+
+[deploy/aca-express.bicep](deploy/aca-express.bicep) deploys the unified GHCR
+monolith (`ghcr.io/tkubica12/agent-mail-guard:<tag>`) in a stateless
+`Microsoft.App/managedEnvironments@2026-03-02-preview` (`environmentMode: 'Express'`,
+no VNet, no Front Door, no `Secret` volumes) with `minReplicas: 0`,
+`maxReplicas: 4`, `concurrentRequests: '20'`, `1.0` vCPU / `2Gi` RAM,
+readiness and liveness probes on `GET /healthz`, a user-assigned managed
+identity (`AZURE_CLIENT_ID`), and private Blob Storage plus an optional Key
+Vault gated by an Enforced Network Security Perimeter (`subscription-identities`).
+
+With `MAIL_GUARD_MODE=azure`, `local_server.py` verifies Entra ID v2 app-only
+RS256 JWTs in-process ([guard/entra.py](guard/entra.py)) via the tenant JWKS
+endpoint (`https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys`)
+and ignores `X-MS-CLIENT-PRINCIPAL-*` headers:
+
+| Setting | Meaning |
+|---|---|
+| `MAIL_GUARD_MODE` | Set `azure` for ACA Express (default `local` unless `WEBSITE_HOSTNAME` is set). |
+| `AZURE_CLIENT_ID` | Client ID GUID of the user-assigned managed identity passed as `client_id` to `IDENTITY_ENDPOINT`. |
+| `ENTRA_TENANT_ID` | Entra tenant GUID (`iss` must equal `https://login.microsoftonline.com/{tenant}/v2.0`, `ver == "2.0"`). |
+| `ENTRA_AUDIENCE` | Accepted API client GUID or `api://<GUID>` (normalized on both configuration and token `aud`). |
+| `ALLOWED_CALLER_OBJECT_IDS` | Comma-separated service principal object IDs permitted on mail routes. |
+| `ENTRA_CALLER_ROLE` | Required app role for mail routes (default `MailGuard.Read`; empty string allows OID-only). Delegated tokens (`scp` or `idtyp != "app"`) are always rejected. |
+| `MAIL_APPROVAL_SITE_OBJECT_ID` | Optional Entra object ID of Agent Approval Kit, strictly disjoint from `ALLOWED_CALLER_OBJECT_IDS`, permitted only on `POST /api/owner_enrollment`. |
+| `ENTRA_ENROLLMENT_ROLE` | Required app role for `POST /api/owner_enrollment` (default `MailGuard.OwnerEnrollment`; must differ from `ENTRA_CALLER_ROLE`). |
+| `IMAP_VAULT_URL`, `IMAP_USER_SECRET_NAME`, `IMAP_PASSWORD_SECRET_NAME` | Key Vault URI and secret names fetched with the UAMI when `MAIL_BACKEND=imap`. |
+
+```sh
+az bicep build --file deploy/aca-express.bicep --stdout > /dev/null
+```
 
 ## Azure Functions
 
@@ -688,10 +758,10 @@ and SHA-256 before parsing, downloads nothing and runs no model repository code.
 
 | `MAIL_DETECTOR` on the guard | Behavior |
 |---|---|
-| Unset | `embedded` in both `--horizon` builds; `off` in source and builds without `--horizon` |
-| `embedded` | In-process, using the private Functions build |
+| Unset | `embedded` in the unified GHCR image and `--horizon` ZIP builds; `off` in source and non-horizon ZIP builds |
+| `embedded` | In-process Horizon Labs ONNX (lazy-loaded on first evaluation; default in the unified GHCR image) |
 | `local` | Separate authenticated worker on loopback |
-| `off` | Explicitly skip the model, never the mandatory rules |
+| `off` | Explicitly skip the model (for tests), never the mandatory rules |
 
 Empty or unknown values reject mail requests. There is no fallback. A detection
 in the message withholds its text and files (`document_attack`). A detection

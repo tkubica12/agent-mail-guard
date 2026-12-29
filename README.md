@@ -63,12 +63,12 @@ to the guard.
 An isolated, offline process extracts text from PDF pages, Word headings and
 tables, or Excel and CSV rows. Complex worksheets keep cell addresses and
 merged ranges. A ZIP lists its entries first; the agent can then preview one
-supported document at a time. No images, OCR, nested archives or bulk downloads.
-On [compatible Linux hosts](REFERENCE.md#converter-host) the guard can start
-a fresh reader for each file without a separate service or Azure account.
-On Linux Functions Flex Consumption, an [optional native build](REFERENCE.md#native-functions-reader)
-can do this in the same Function App. It sends the file only after the
-child process confirms isolation. If that fails, there is no fallback.
+supported document at a time. No images, nested archives or bulk downloads.
+The unified GHCR container bundles a [contained subprocess reader](REFERENCE.md#converter-host)
+isolated with resource limits, clean environment and a seccomp allowlist
+without requiring `unshare`. On Linux Functions Flex Consumption, an
+[optional native build](REFERENCE.md#native-functions-reader) can run the
+isolated reader in the same Function App. Both fail closed with no fallback.
 
 The guard checks and masks the extracted content before shortening it.
 For an eligible **unredacted original**, the owner must separately approve
@@ -154,17 +154,27 @@ needed, and setup does not enable either kind of exception.
 
 ## Connect a mailbox
 
-Run a [local IMAP container](REFERENCE.md#local-imap) for providers such
-as Seznam, or pull a prebuilt image from GHCR:
+Pull the unified GHCR container image, which bundles the local
+[Horizon Labs ONNX model](REFERENCE.md#horizon) (Apache-2.0) and the
+contained [attachment converter](REFERENCE.md#converter-host):
 
 ```sh
 docker pull ghcr.io/tkubica12/agent-mail-guard:latest
 ```
 
-On [Azure Functions](REFERENCE.md#azure-functions), use IMAP with
-credentials in Key Vault or Gmail via Azure Connector Gateway. Prebuilt
-Linux x86_64 Flex Consumption packages (`guard.zip`, `guard-native.zip`)
-and their `SHA256SUMS.txt` checksums are published on
+Run the same image for:
+
+- **[Local Docker / IMAP](REFERENCE.md#local-imap)** (`MAIL_GUARD_MODE=local`,
+  SQLite state, static bearer token, TLS IMAP).
+- **[Azure Container Apps Express](REFERENCE.md#azure-container-apps-express)**
+  (`MAIL_GUARD_MODE=azure`, scale-to-zero, in-app Entra ID v2 JWT verification,
+  user-assigned managed identity, private Blob Storage and optional Key Vault
+  behind an Enforced Network Security Perimeter without a VNet, Gmail
+  Connector Gateway or IMAP; see [deploy/aca-express.bicep](deploy/aca-express.bicep)).
+
+On [Azure Functions](REFERENCE.md#azure-functions), prebuilt Linux x86_64 Flex
+Consumption packages (`guard.zip`, `guard-native.zip`) and their
+`SHA256SUMS.txt` checksums are published on
 [GitHub Releases](https://github.com/tkubica12/agent-mail-guard/releases).
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**

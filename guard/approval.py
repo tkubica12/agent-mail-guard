@@ -246,6 +246,21 @@ def local_token(setting, *, create=False):
     return token
 
 
+def local_secret(env_setting, file_setting, *, create=False):
+    has_env = bool(os.getenv(env_setting))
+    has_file = bool(os.getenv(file_setting))
+    if has_env and has_file:
+        raise NotConfigured("Configure only one approval token source")
+    if has_env:
+        token = os.environ[env_setting].rstrip("\r\n")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+            raise NotConfigured("Invalid approval token")
+        return token
+    if has_file:
+        return local_token(file_setting, create=create)
+    raise NotConfigured("Missing approval token")
+
+
 def trust(*, azure, collection=None):
     origin = os.environ["MAIL_APPROVAL_ORIGIN"]
     if azure:
@@ -277,7 +292,7 @@ def client(*, azure, collection=None):
 
             base_url = None
         else:
-            token = local_token("MAIL_APPROVAL_API_TOKEN_FILE")
+            token = local_secret("MAIL_APPROVAL_API_TOKEN", "MAIL_APPROVAL_API_TOKEN_FILE")
             base_url = os.getenv("MAIL_APPROVAL_BASE_URL")
         factory = _StatusClient if collection else Client
         return factory(anchors, token=token, base_url=base_url, resource_type="mailbox",

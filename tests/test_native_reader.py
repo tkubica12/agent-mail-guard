@@ -8,6 +8,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
+from converter import subprocess_reader
 from guard.native_reader import _exchange
 
 
@@ -34,8 +35,9 @@ class ReaderChannel(unittest.TestCase):
 
     def test_bounded_complete_response_only(self):
         ready = "print('READY', flush=True)\nassert sys.stdin.buffer.read() == b'document'\n"
-        for script, error in (("print('x'*1048577)", RuntimeError), ("print('{}'); sys.exit(1)", RuntimeError),
-                              ("print('[]')", ValueError), ("print('{')", ValueError), ("time.sleep(5)", TimeoutError)):
-            with self.subTest(script=script), channel(ready + script) as child:
-                with self.assertRaises(error):
-                    _exchange(child, b"document", time.monotonic() + 1)
+        for exchange in (_exchange, subprocess_reader._exchange):
+            for script, error in (("print('x'*1048577)", RuntimeError), ("print('{}'); sys.exit(1)", RuntimeError),
+                                  ("print('[]')", ValueError), ("print('{')", ValueError), ("time.sleep(5)", TimeoutError)):
+                with self.subTest(exchange=exchange.__module__, script=script), channel(ready + script) as child:
+                    with self.assertRaises(error):
+                        exchange(child, b"document", time.monotonic() + 1)

@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from waitress import create_server
 
-from deploy import kit
+from deploy import fetch_horizon, kit
 from deploy.package import build
 from guard import horizon, native_reader
 from guard.detector import LocalShield, chunks, configured_detector
@@ -279,3 +279,48 @@ assert configured_detector() is None
             self.assertIsNone(g.read(msg.id)["original_url"])
             msg.subject = "Password reset"
             self.assertNotIn("original_url", g.read(msg.id))
+
+    def test_fetch_horizon_verifies_size_sha256_and_writes_apache_attribution(self):
+        tok_bytes = b'{"version":"1.0"}'
+        onnx_bytes = b"ONNX-MOCK-WEIGHTS"
+        assets = {
+            "tokenizer.json": (len(tok_bytes), hashlib.sha256(tok_bytes).hexdigest()),
+            "onnx/model_quantized.onnx": (len(onnx_bytes), hashlib.sha256(onnx_bytes).hexdigest()),
+        }
+        payloads = {"/tokenizer.json": tok_bytes, "/onnx/model_quantized.onnx": onnx_bytes}
+
+        def app(environ, start_response):
+            data = payloads.get(environ["PATH_INFO"])
+            if data is None:
+                start_response("404 Not Found", [])
+                return []
+            start_response("200 OK", [("Content-Length", str(len(data)))])
+            return [data]
+
+        server = create_server(app, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.effective_port}"
+            with tempfile.TemporaryDirectory() as tmp, patch.object(horizon, "ASSETS", assets):
+                out = Path(tmp) / "horizon"
+                fetch_horizon.download_verified(url, out)
+                self.assertEqual((out / "tokenizer.json").read_bytes(), tok_bytes)
+                self.assertEqual((out / "onnx/model_quantized.onnx").read_bytes(), onnx_bytes)
+                self.assertIn("Apache License", (out / "LICENSE").read_text(encoding="utf-8"))
+                self.assertIn(fetch_horizon.COMMIT, (out / "NOTICE").read_text(encoding="utf-8"))
+
+                # Tampered file fails closed.
+                payloads["/onnx/model_quantized.onnx"] = b"X" * len(onnx_bytes)
+                with self.assertRaises(ValueError):
+                    fetch_horizon.download_verified(url, Path(tmp) / "bad-hash")
+
+                # Oversized file fails closed.
+                payloads["/onnx/model_quantized.onnx"] = onnx_bytes + b"extra"
+                with self.assertRaises(ValueError):
+                    fetch_horizon.download_verified(url, Path(tmp) / "bad-size")
+        finally:
+            server.task_dispatcher.shutdown()
+            server.close()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
