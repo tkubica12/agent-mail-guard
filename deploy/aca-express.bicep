@@ -79,7 +79,7 @@ var blobDataContributorRole = subscriptionResourceId('Microsoft.Authorization/ro
 var keyVaultSecretsUserRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
 var keyVaultName = 'kv-${take(uniqueString(resourceGroup().id, name), 12)}'
 
-var effectiveImapVaultUrl = deployKeyVault ? 'https://${keyVaultName}${environment().suffixes.keyvaultDns}/' : imapVaultUrl
+var effectiveImapVaultUrl = deployKeyVault ? 'https://${keyVaultName}${az.environment().suffixes.keyvaultDns}/' : imapVaultUrl
 var providerEnv = backend == 'gmail' ? [
   { name: 'GMAIL_GATEWAY_MCP_URL', value: gmailGatewayMcpUrl }
 ] : concat([
