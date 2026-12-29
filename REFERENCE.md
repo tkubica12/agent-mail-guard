@@ -264,7 +264,8 @@ failed check, denial or expiry gives no bytes. A lost response is not
 replayable. The bytes are **unredacted** and may include private values,
 images, hidden data or malware not seen in the preview. Only deliver them to
 an isolated destination. Never use the supplied name as a path. Historical
-approval cannot retrieve a file or relax its age limit.
+archive sessions can never retrieve unredacted originals or relax their age
+limit.
 
 ### Converter host
 
@@ -441,12 +442,13 @@ writes elsewhere. Securely injected `IMAP_USER` and `IMAP_PASSWORD` or
 [Key Vault](#azure-functions) are alternatives to the two mailbox files.
 
 **IMAP queries:** up to 64 terms. Use `from:`, `to:`, `cc:`, `bcc:`, `subject:`,
-free text, `"phrase"`, `-term`, `OR`, `subject:(one OR two)`, `after:`/`before:`
-with `YYYY/MM/DD`, `newer_than:`/`older_than:` with `d`, `m` (30 days) or `y`
-(365 days), `larger:`/`smaller:` with optional K/M, `is:read`, `is:unread`,
-`is:starred`, `in:folder`, `in:anywhere` and `has:attachment`. Junk and trash
-are skipped by default, not forbidden. Non-ASCII header search depends on
-provider support for UTF-8 literals; candidates are also decoded locally.
+free text, `"phrase"`, `-term`, `AND`, `OR`, `(from:a OR to:a)`, `subject:(one OR two)`,
+`after:`/`before:` with `YYYY/MM/DD` or `YYYY-MM-DD`, `newer_than:`/`older_than:` with `d`,
+`m` (30 days) or `y` (365 days), `larger:`/`smaller:` with optional K/M, `is:read`,
+`is:unread`, `is:starred`, `in:folder`, `in:anywhere`, `has:attachment`, `filename:name`
+and `-filename:name`. Junk and trash are skipped by default, not forbidden. Non-ASCII
+header search depends on provider support for UTF-8 literals; candidates are also
+decoded locally.
 
 Recent UIDs per folder are sorted by internal date. Search pages use offsets,
 not snapshots. Attachment filtering happens after pagination. Messages over
@@ -525,8 +527,12 @@ The server chooses the mailbox and policy.
 | `/api/attachment_previews` | `message_id`, `attachment_ids` (1–5 distinct), optional total `max_chars` | Ordered [per-file results](#selective-previews), ZIP listings only |
 | `/api/prepare_attachment` | `message_id`, `attachment_id` | File request code and polling ID, not permission |
 | `/api/attachment_status` | `request_id` | Status or one approved original for an isolated client |
-| `/api/prepare_exception` | `start_date`, `end_date`, `subject`, `max_results=1` | [Historical request](#historical-access) code and polling ID, not permission |
-| `/api/exception_status` | `request_id` | Request status or one-time result |
+| `/api/prepare_exception` | `start_date`, `end_date`, `reason`, optional `duration_minutes`, `max_searches`, `max_reads`, `max_previews` | [Archive search session](#historical-access) request code and polling ID, not permission |
+| `/api/exception_status` | `request_id` | Request status or `approved` with active `grant` lease |
+| `/api/exception_search` | `grant_id`, `query=""`, `max_results=20`, `page_token=""` | Sanitized summaries strictly within the approved UTC window plus updated `grant` |
+| `/api/exception_read` | `grant_id`, `message_id`, `max_chars=20000` | Sanitized message plus optional attachment inventory (no bytes) and updated `grant` |
+| `/api/exception_attachment_preview` | `grant_id`, `message_id`, `attachment_id`, optional `member_id`, `max_chars=20000` | Sanitized document preview or ZIP listing within the approved UTC window plus updated `grant` |
+| `/api/revoke_exception` | `grant_id` or `all: true` | Immediately revokes one or all active archive leases for the caller |
 
 Only the [owner site](#owner-site-setup) can call `POST /api/owner_enrollment`.
 Its credentials cannot call the mail routes above.
@@ -564,8 +570,9 @@ Neither error means denial, `pending` or a mail provider failure. **This
 call** did not consume consent or access mail. Another collector may have
 succeeded. **Stop polling; do not automatically retry or prepare again.**
 No `Retry-After` is sent. Do not infer this condition from other `503`
-responses. An approved search with no matches returns HTTP `200`
-with `{"status":"completed","emails":[],"count":0,"withheld":0}`.
+responses. An approved archive session returns HTTP `200` with
+`{"status":"approved","grant":{...}}`, and an archive search with no matches
+returns HTTP `200` with `{"count":0,"withheld":0,"emails":[],"next_page_token":null,"grant":{...}}`.
 
 ## MCP
 
@@ -587,10 +594,12 @@ The adapter reads `/api/policy` at startup to set tool limits. Only HTTP
 `404` on this call selects just the three tools above, with no advertised
 server limits. Other errors, including `403`, `5xx` and an invalid policy,
 stop discovery. Restart after changes; `mail_policy` retrieves current
-caps. When enabled, `mail_prepare_exception` and `mail_exception_status`
-allow requests and polling, **never approval**. Both status tools surface
-the two `503` codes above as tool errors, never as mailbox results. No bulk
-download tool is exposed.
+caps. When enabled, `mail_prepare_exception`, `mail_exception_status`,
+`mail_exception_search`, `mail_exception_read`, `mail_revoke_exception` and
+(when attachment previews are also enabled with `max_previews > 0`)
+`mail_exception_attachment_preview` manage archive search sessions, **never
+approval**. Both status tools surface the two `503` codes above as tool errors,
+never as mailbox results. No bulk download tool is exposed.
 
 `mail_attachment_preview` appears when enabled. `mail_attachment_previews`
 also requires `read` and the advertised `attachment_preview_batch` capability.
@@ -642,10 +651,13 @@ withheld rows), one message per read or attachment response, and uncompressed
 JSON bytes including base64. **Batch previews** reserve **one operation and
 one message per requested ID** together before provider access, even for
 unavailable or withheld items. The final serialized JSON bytes are charged
-once before releasing any result. File preparation and collection each count as
-a message; status-only polls do not. Historical requests and polls charge operations
-and bytes but only returned rows count as messages. An internal retry of a
-Kit status GET does not incur another charge. Separate client requests do.
+once before releasing any result. File preparation and collection each count as a message; status-only polls do
+not. Historical session preparation and status polls charge operations and
+bytes, not messages; `exception_search` charges returned rows, `exception_read`
+and `exception_attachment_preview` charge one message each, and
+`revoke_exception` bypasses quotas so active leases can always be revoked. An
+internal retry of a Kit status GET does not incur another charge. Separate
+client requests do.
 A limit blocks the entire result (`429`); storage failure prevents release
 (`503`). A lost response does not refund charges. Quotas limit release, not
 provider or detector work.
@@ -721,10 +733,12 @@ the worker mailbox credentials, managed identity access or agent access.
 
 ## Historical access
 
-This optional flow allows **one search with sanitized bodies** outside a
-positive `MAIL_MAX_AGE_DAYS` limit. It requires `MAIL_ACCESS=read`. Only the
-age window changes. Sender, folder, masking, detection and quotas still apply.
-There are no downloads, new tokens or changes to normal permissions.
+This optional flow opens a time- and budget-limited **read-only archive search
+session (lease)** outside a positive `MAIL_MAX_AGE_DAYS` limit. It requires
+`MAIL_ACCESS=read`. Only the age window changes within the approved UTC range.
+Sender, folder, masking, pickup redaction, security withholding, prompt
+injection detection and quotas still apply. Archive sessions never release
+unredacted original files, never send mail and never change normal permissions.
 
 Do not enable this if the agent can operate the owner's device, access the
 Google session or passkey, or modify either deployment (code, settings or
@@ -732,22 +746,24 @@ package). Keep enrollment, passkey sync and recovery outside the agent's reach.
 Use a trusted device and a bookmarked approval site, not an unsolicited link.
 The guard itself [verifies each approval](#decision-verification).
 
-### Request and review
+### Request, review and lease lifecycle
 
-1. Read `/api/policy`. `exceptions` gives `enabled`, `max_days`, `max_results`,
-   `max_chars` and `subject_filter`. With `MAIL_EXCEPTIONS=true`, out-of-range
-   page and body limits, disabled inventory, restricted reads and recognized
-   out-of-window date predicates return `422`. [Batch previews](#selective-previews)
-   return `400` for invalid budgets. No policy error creates a request or
-   notification. Age-limited searches include `scope_note`. Date syntax checks
-   are hints; the guard checks every result. With the switch off both
-   exception routes return `404`.
+1. Read `/api/policy`. `exceptions` gives `enabled`, `max_days`, `max_minutes`,
+   `max_searches`, `max_reads`, `max_previews` and the caller's `active_grants`
+   (grant IDs, date ranges, expiry timestamps and remaining budgets — no mail
+   content). With `MAIL_EXCEPTIONS=true`, out-of-range page and body limits,
+   disabled inventory, restricted reads and recognized out-of-window date
+   predicates return `422`. [Batch previews](#selective-previews) return `400`
+   for invalid budgets. No policy error creates a request or notification.
+   Age-limited searches include `scope_note`. Date syntax checks are hints; the
+   guard checks every result. With the switch off all six archive routes return
+   `404`.
 2. Only on explicit user request, send `/api/prepare_exception` a body such as
-   `{"start_date":"2023-05-01","end_date":"2023-06-01","subject":"Booking","max_results":3}`.
+   `{"start_date":"2023-01-01","end_date":"2024-01-01","duration_minutes":15,"max_searches":10,"max_reads":5,"max_previews":3,"reason":"Find 2023 ACME contract and PDF"}`.
    Use full UTC days from 1971, start inclusive and **end exclusive**, entirely
-   older than the normal window. The subject is a literal case-insensitive
-   substring, not a body search or provider query. Use 2–80 letters or digits
-   with optional internal hyphens or single spaces. Do not include secrets.
+   older than the normal window (`start < end <= today_utc - max_age_days`).
+   `reason` is 3–240 characters without control or formatting characters.
+   `max_previews` is strictly `0` when `MAIL_ATTACHMENT_PREVIEWS` is off.
 3. The response contains `status: "pending"`, `request_id`, `user_code`
    (eight characters grouped 4-4), fixed `verification_uri`, `expires_at`
    and `interval` (five seconds). The request lasts five minutes from issue.
@@ -758,34 +774,53 @@ The guard itself [verifies each approval](#decision-verification).
    [enrolled owner](#owner-site-setup). With optional Kit Web Push, the
    owner opens the notification, signs in and compares the code without
    retyping it. Otherwise they sign in at the bookmarked site and enter the code.
-   Check the mailbox, operation, exclusive UTC end date, filter, limits and
-   expiry. Each review replaces the previous challenge. Approval requires
-   fresh WebAuthn user verification even when signed in. The code, login,
-   click, polling ID or a stored status alone cannot grant access.
+   Check the mailbox, operation, exclusive UTC end date, duration, search/read/preview
+   budgets, reason and expiry. Each review replaces the previous challenge.
+   Approval requires fresh WebAuthn user verification even when signed in. The
+   code, login, click, polling ID or a stored status alone cannot grant access.
 5. As the original caller, poll `/api/exception_status` with `{"request_id":"…"}`
    only after `pending`, at least five seconds after the last reply. Never
    overlap polls: the interval is not a response timeout. Stop on
-   `denied`, `expired`, `consumed`, `completed` or an error. A `429` can mean
-   throttling or a quota limit. Only one poll can receive `completed` with
-   `count`, `withheld` and `emails`, without message IDs, thread IDs, file
-   flags, links to originals or continuation tokens.
+   `denied`, `expired`, `consumed`, `approved` or an error. A `429` can mean
+   throttling or a quota limit. Only one poll can receive `status: "approved"`
+   with a `grant` object (`grant_id`, `start_date`, `end_date`, `expires_at`,
+   `remaining_searches`, `remaining_reads`, `remaining_previews`, `reason`).
+6. Use the lease iteratively with the same caller identity:
+   - `POST /api/exception_search`: atomically checks `grant_id`, caller, policy
+     `binding`, expiry and decrements `remaining_searches` **before** querying
+     the provider. Supports full search (`from:`, `to:`, `cc:`, `subject:`,
+     body text, `has:attachment`, `filename:`, `AND`/`OR`, negation, narrower
+     dates) on Gmail and IMAP, while enforcing `[start_date, end_date)` in both
+     the provider query and strict post-filtering (`start <= received(msg) < end`).
+     Returns sanitized summaries only (no bodies).
+   - `POST /api/exception_read`: atomically verifies the lease and decrements
+     `remaining_reads` before fetching the message, rejects messages outside
+     `[start_date, end_date)` or policy (`422`), runs full `Guard.read_result`
+     sanitization and detection, and includes attachment inventory (no bytes)
+     when previews are permitted.
+   - `POST /api/exception_attachment_preview`: permitted only when
+     `policy.attachments` is enabled and `remaining_previews > 0`. Atomically
+     decrements `remaining_previews` before loading the message or invoking the
+     isolated converter, rejects messages outside `[start_date, end_date)`, and
+     applies the same isolated conversion, screening and pickup redaction as
+     ordinary previews. Never returns raw original bytes.
+   - `POST /api/revoke_exception`: immediately deletes one lease (`grant_id`) or
+     all active leases (`all: true`) for the caller from the guard's private
+     store. Subsequent calls with a revoked `grant_id` fail immediately (`404`).
 
-The guard consumes consent atomically **before** fetching mail. A lost
-response, expiry, quota failure or detector outage cannot authorize a repeat.
-For both history and original-file requests, the Gmail gateway client disables
-its usual session restart and rate-limit retries. A provider failure after
-consumption does not restore the grant.
-Never automatically prepare another request. A new request can replace a
-terminal record. The search is one bounded batch, not exhaustive. Indexing,
-UID ordering and post-filtering can reduce results. Gmail uses epoch bounds;
-IMAP pads its date search by a day on each side and checks UTC before loading
-bodies. Both recheck receipt times and decoded subjects.
+The guard consumes approval consent atomically **before** committing the lease,
+and decrements each operation budget atomically in SQLite (`BEGIN IMMEDIATE`)
+or Azure Blob Storage (ETag CAS) **before** contacting the mail provider.
+Any policy, limit, backend, detector or mailbox change invalidates existing
+leases via `binding`. A lost response, expiry, quota failure or detector outage
+cannot authorize a repeat or refund a budget unit. Never automatically prepare
+another request.
 
 ### Decision verification
 
-The guard enforces both historical searches and [originals](#one-original).
+The guard enforces both historical archive sessions and [originals](#one-original).
 The Kit hosts the review UI and decision API. **No database is shared.**
-Only the guard may read or write its trust and single-use state.
+Only the guard may read or write its trust, single-use and lease state.
 
 - **Enrollment.** The Kit calls `POST /api/owner_enrollment` directly, not
   through the agent. Both services check signed Google ID tokens, the
@@ -800,16 +835,16 @@ Only the guard may read or write its trust and single-use state.
   audience, operation, purpose, exact parameters, request ID and expiry.
   It asks the Kit to evaluate the operation, then opens an idempotent request
   only for an approval-required response. The Kit sees these parameters,
-  including the subject filter or sanitized file metadata and digests, not
-  message bodies, file bytes or provider credentials.
+  including the date range, budgets and reason (or sanitized file metadata and
+  digests for originals), not message bodies, file bytes or provider credentials.
 - **Collection.** The guard checks caller and operation, polls the Kit and
   requests a fresh evaluation. It verifies the WebAuthn assertion over its
   own snapshot and review nonce with the key it pinned, including origin,
   RP ID, credential ID, signature, presence and user verification. A remote
   status or decision alone is insufficient. The guard atomically consumes
   the matching snapshot in SQLite or by conditional Blob write before
-  retrieving data. It checks current mail policy, scope, quotas, deadline
-  and, for an original, message and file contents again.
+  issuing a lease or retrieving an original. It checks current mail policy,
+  scope, quotas, deadline and, for an original, message and file contents again.
 
 Only the original caller can collect the result. Once consent is consumed,
 a failed or lost result cannot be collected again. A Kit outage before
@@ -915,12 +950,15 @@ before assuming that the guard did not save the key.
 
 **Enable separately.** For history set `historicalAccess=true`
 (`MAIL_EXCEPTIONS=true`) and a positive `maxAgeDays` (`MAIL_MAX_AGE_DAYS`).
-`exceptionMaxDays` (`MAIL_EXCEPTION_MAX_DAYS`) defaults to 31 (1–366);
-`exceptionMaxResults` (`MAIL_EXCEPTION_MAX_RESULTS`) defaults to 10
-(1–100, capped by `MAIL_MAX_RESULTS`). Each body is capped at the smaller of 20,000 and
-`MAIL_MAX_CHARS`. Originals require `attachmentOriginals=true`
-(`MAIL_ATTACHMENT_ORIGINALS=true`) and a configured converter. Disabling
-either switch stops its retrievals without replacing the pinned key.
+Optional ceilings: `exceptionMaxDays` (`MAIL_EXCEPTION_MAX_DAYS`, default
+36500, 1–36500), `exceptionMaxMinutes` (`MAIL_EXCEPTION_MAX_MINUTES`, default
+60, 1–60), `exceptionMaxSearches` (`MAIL_EXCEPTION_MAX_SEARCHES`, default 25,
+1–25), `exceptionMaxReads` (`MAIL_EXCEPTION_MAX_READS`, default 15, 1–15) and
+`exceptionMaxPreviews` (`MAIL_EXCEPTION_MAX_PREVIEWS`, default 10, 0–10;
+forced to 0 when `MAIL_ATTACHMENT_PREVIEWS` is off). Originals require
+`attachmentOriginals=true` (`MAIL_ATTACHMENT_ORIGINALS=true`) and a configured
+converter. Disabling either switch stops its operations without replacing the
+pinned key.
 
 ## Development
 

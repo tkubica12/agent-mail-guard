@@ -20,7 +20,7 @@ the registration and atomically saves the first key. The site cannot replace it.
 **Registration grants no access.** A screen asking for a request code means
 the Kit is ready for a review, not that a request exists.
 
-The administrator can enable [one historical search](../REFERENCE.md#historical-access)
+The administrator can enable [historical archive search sessions](../REFERENCE.md#historical-access)
 and [one original file](#one-original-file) independently. Neither starts
 automatically when the agent hits a policy limit.
 
@@ -103,7 +103,7 @@ waiting for response headers. It does not establish where the delay was.
 | `reserve`, `anchor`, `consume` | Caller and scope, durable poll reservation, pinned key or atomic single-use write. |
 | `identity`, `poll`, `reevaluate` | Managed identity for the Kit, task GET or fresh evaluation POST. |
 | `check`, `verify`, `release` | Task binding, decision and signature, or the guard's final scope and result checks. |
-| `total` | Returned `pending`, `completed`, `denied`, `expired` or `consumed`. |
+| `total` | Returned `pending`, `approved`, `completed`, `denied`, `expired` or `consumed`. |
 
 Failure outcomes are `invalid`, `limited`, `busy`, `rejected`, `timeout`,
 `transport`, `http_error`, `storage_error` or `error`. A timeout needs a
@@ -194,7 +194,9 @@ Denial, mismatch or expiry releases nothing. A lost result cannot be replayed.
 HTTP returns base64; the [MCP adapter](../REFERENCE.md#mcp) saves a new
 `.bin` and returns the path and metadata. The original is unredacted and
 untrusted. [Historical access](../REFERENCE.md#historical-access) is a
-separate opt-in for one filtered batch, never files. Both are off by default.
+separate opt-in for time- and budget-limited archive search sessions (summaries,
+sanitized reads and optional sanitized previews, never unredacted originals).
+Both are off by default.
 
 ## Enrollment diagnostics
 

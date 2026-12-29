@@ -87,3 +87,23 @@ def prepare_exception(req: func.HttpRequest) -> func.HttpResponse:
 @app.route(route="exception_status", methods=["POST"])
 def exception_status(req: func.HttpRequest) -> func.HttpResponse:
     return _run(req, "exception_status")
+
+
+@app.route(route="exception_search", methods=["POST"])
+def exception_search(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "exception_search")
+
+
+@app.route(route="exception_read", methods=["POST"])
+def exception_read(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "exception_read")
+
+
+@app.route(route="exception_attachment_preview", methods=["POST"])
+def exception_attachment_preview(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "exception_attachment_preview")
+
+
+@app.route(route="revoke_exception", methods=["POST"])
+def revoke_exception(req: func.HttpRequest) -> func.HttpResponse:
+    return _run(req, "revoke_exception")

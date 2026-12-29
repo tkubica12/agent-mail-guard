@@ -122,7 +122,8 @@ class Hosts(unittest.TestCase):
 
     def test_functions_expose_only_the_local_mail_routes_and_separate_enrollment_as_post(self):
         mail = {"policy", "search", "sync", "read", "attachments", "attachment_preview", "attachment_previews",
-                "prepare_attachment", "attachment_status", "prepare_exception", "exception_status"}
+                "prepare_attachment", "attachment_status", "prepare_exception", "exception_status",
+                "exception_search", "exception_read", "exception_attachment_preview", "revoke_exception"}
         self.assertEqual(set(ROUTES), mail)
         triggers = [binding for function in function_app.app.get_functions()
                     for binding in json.loads(function.get_function_json())["bindings"]
@@ -277,6 +278,22 @@ class Hosts(unittest.TestCase):
                 mail_reader.register()
                 names = {t.name for t in asyncio.run(mail_reader.server.list_tools())}
                 self.assertEqual(names, {mail_reader.prefix + "_" + op for op in ("search", "sync", "read", "policy")})
+
+    def test_archive_preview_tool_omitted_when_max_previews_is_zero(self):
+        policy = dict(
+            access="read", max_age_days=90, max_results=20, max_chars=20000,
+            attachment_previews=False, attachment_originals=False,
+            exceptions=dict(enabled=True, max_days=36500, max_minutes=60, max_searches=25,
+                            max_reads=15, max_previews=0, active_grants=[]),
+        )
+        with patch.object(mail_reader, "_call", return_value=policy), \
+                patch.object(mail_reader, "server", mail_reader.MailServer("test")):
+            mail_reader.register()
+            names = {t.name for t in asyncio.run(mail_reader.server.list_tools())}
+        self.assertIn(mail_reader.prefix + "_exception_search", names)
+        self.assertIn(mail_reader.prefix + "_exception_read", names)
+        self.assertIn(mail_reader.prefix + "_revoke_exception", names)
+        self.assertNotIn(mail_reader.prefix + "_exception_attachment_preview", names)
 
     def test_stdio_to_loopback(self):
         token = secrets.token_urlsafe()

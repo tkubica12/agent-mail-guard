@@ -8,7 +8,7 @@ import re
 import ssl
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
 from email.parser import BytesHeaderParser
 from email.utils import parseaddr
@@ -16,7 +16,7 @@ from functools import partial
 
 from .azure import key_vault_secret
 from .model import Attachment, DeferredPart, Message, NotFound, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
-from .query import HEADERS, Query, parse_query, quote, render
+from .query import HEADERS, MONTHS, Query, parse_query, quote, render
 from .sanitizer import fold
 from .text import html_text
 
@@ -142,6 +142,11 @@ def _evaluate(client, key, cache):
         return _search(client, criteria)
     if key[0] == "or":
         return _evaluate(client, key[1], cache) | _evaluate(client, key[2], cache)
+    if key[0] == "and":
+        result = _evaluate(client, key[1], cache)
+        for child in key[2:]:
+            result &= _evaluate(client, child, cache)
+        return result
     if key[0] == "not":
         if "all" not in cache:
             cache["all"] = _search(client, "ALL")
@@ -364,6 +369,23 @@ def _load(client, folder, generation, info, export=False, *, selective=False):
     return _parse(msg, raw, export)
 
 
+def _matches_files(msg: Message, terms: Query) -> bool:
+    if terms.has_attachment and not msg.has_attachments:
+        return False
+    if not terms.filenames:
+        return True
+    names = [fold(a.name) for a in msg.attachments if a.name]
+    for negated, values in terms.filenames:
+        hit = any(fold(value) in name for value in values for name in names)
+        if negated == hit:
+            return False
+    return True
+
+
+def _imap_date(day) -> str:
+    return f"{day.day:02d}-{MONTHS[day.month - 1]}-{day.year:04d}"
+
+
 class ImapBackend:
     @contextmanager
     def _connect(self):
@@ -464,6 +486,12 @@ class ImapBackend:
     def search(self, query: str, wanted: int, page_token: str, *,
                utc_window: tuple[datetime, datetime] | None = None) -> SearchPage:
         terms = parse_query(query)
+        if utc_window is not None:
+            # IMAP SINCE/BEFORE ignore offsets. Pad by a day and enforce exact UTC below.
+            # Prepending after parse_query ensures top-level OR in the query cannot escape the window.
+            lo = (utc_window[0] - timedelta(days=1)).date()
+            hi = (utc_window[1] + timedelta(days=1)).date()
+            terms.keys = [f"SINCE {_imap_date(lo)}", f"BEFORE {_imap_date(hi)}", *terms.keys]
         if page_token and not re.fullmatch(r"\d{1,7}", page_token):
             raise UserError()
         offset = int(page_token or 0)
@@ -473,11 +501,21 @@ class ImapBackend:
             for folder in _folders(client, terms):
                 generation = _examine(client, folder)
                 uids = sorted(_matches(client, terms), reverse=True)
-                total += len(uids)
-                for info in _info(client, uids[:offset + wanted]):
-                    if utc_window and not utc_window[0] <= info[0] < utc_window[1]:
-                        continue
-                    candidates.append((info, folder, generation))
+                if utc_window is None:
+                    total += len(uids)
+                    for info in _info(client, uids[:offset + wanted]):
+                        candidates.append((info, folder, generation))
+                else:
+                    matched = 0
+                    for i in range(0, len(uids), 300):
+                        for info in _info(client, uids[i:i + 300]):
+                            if utc_window[0] <= info[0] < utc_window[1]:
+                                candidates.append((info, folder, generation))
+                                matched += 1
+                                total += 1
+                        if matched >= offset + wanted:
+                            total += len(uids) - min(len(uids), i + 300)
+                            break
             candidates.sort(reverse=True)
             current, used = None, 0
             for info, folder, generation in candidates[offset:offset + wanted]:
@@ -489,7 +527,7 @@ class ImapBackend:
                         raise NotFound()
                     current = folder
                 msg = _load(client, folder, generation, info)
-                if not terms.has_attachment or msg.has_attachments:
+                if _matches_files(msg, terms):
                     messages.append(msg)
                 used += cost
                 offset += 1

@@ -53,9 +53,12 @@ class Assertions(unittest.TestCase):
         self.kit.fetch.side_effect = self.kit.call
         with patch("time.time", return_value=now):
             status, result = post("exception_status", **key)
-            self.assertEqual((status, result["status"]), (200, "completed"))
+            self.assertEqual((status, result["status"]), (200, "approved"))
+            self.assertIn("grant", result)
             self.assertNotIn("proof", result)
             self.assertEqual(post("exception_status", **key), (200, {"status": "consumed"}))
+            code, found = post("exception_search", grant_id=result["grant"]["grant_id"], query="Pobyt")
+            self.assertEqual((code, found["count"]), (200, 1))
         self.assertEqual(len(self.provider.calls), 1)
 
     def test_remote_allow_still_requires_guard_pinned_key_origin_and_user_verification(self):
@@ -99,11 +102,13 @@ class Assertions(unittest.TestCase):
             "audience": changed(("context", "audience"), "other"),
             "expiry": changed(("context", "expires"), int(time.time()) + 600),
             "request": changed(("context", "request_id"), "z" * 32),
-            "subject": changed(parameters + ("subject",), "Other"),
             "start": changed(parameters + ("start_date",), "2023-04-01"),
             "end": changed(parameters + ("end_date",), "2023-05-13"),
-            "limit": changed(parameters + ("max_results",), 1),
-            "characters": changed(parameters + ("max_chars",), 1000),
+            "duration": changed(parameters + ("duration_minutes",), 30),
+            "searches": changed(parameters + ("max_searches",), 20),
+            "reads": changed(parameters + ("max_reads",), 10),
+            "previews": changed(parameters + ("max_previews",), 1),
+            "reason": changed(parameters + ("reason",), "Different reason"),
             "policy": changed(parameters + ("binding",), "b" * 64),
         })
 

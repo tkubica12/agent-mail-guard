@@ -111,12 +111,12 @@ For ongoing tasks, the agent can save a sync cursor and resume from it
 instead of repeating a full search. Clients should deduplicate by message ID
 because retries and overlapping sync windows can return a message more than once.
 
-### One-time approval for older mail
+### Time- and budget-limited archive search sessions
 
-Suppose you normally allow the last 30 days, but you need to find an old
-hotel reservation. With [historical access](REFERENCE.md#historical-access)
-enabled, you can approve **one search and read** without changing that limit.
-This feature is off by default.
+Suppose you normally allow the last 90 days, but you need to track down a 2023
+contract and its PDF attachment. With [historical access](REFERENCE.md#historical-access)
+enabled, one passkey approval opens a short **read-only archive search session
+(lease)** without changing your normal age limit. This feature is off by default.
 
 **Set up once, before requesting an exception.** Open the separate
 [Agent Approval Kit](REFERENCE.md#owner-site-setup) site
@@ -126,25 +126,29 @@ Wait for the guard to verify and save it. No request, code or mail access is
 needed, and setup does not enable either kind of exception.
 
 1. **Request.** Hitting the age limit never creates a request or sends a
-   notification. On your explicit instruction, the agent makes a separate
-   request: up to three messages received **May 1–31, 2023 (UTC)** whose
-   subject contains `Booking` (literal, case-insensitive).
+   notification. On your explicit instruction, the agent requests an archive
+   session for a UTC date range (e.g. **2023-01-01 to 2024-01-01**, end
+   exclusive) with a short reason, duration (`1–60` minutes) and budgets for
+   searches, reads and optional sanitized attachment previews.
 2. **Review.** The agent shows an eight-character code. You have **five minutes**.
    On a trusted device, open the Kit notification if enabled, sign in and
    compare the code with the one in your conversation without retyping it.
    Alternatively, sign in at the bookmarked site and enter the code. Check
-   the application, caller, mailbox, dates, subject filter, limits and expiry.
-   Deny any mismatch.
+   the application, caller, mailbox, UTC dates, duration, budgets, reason and
+   expiry. Deny any mismatch.
 3. **Decide.** Deny the request or approve it once. Each approval requires
    fresh user verification with the owner's passkey, even when already signed
    in. The code only opens the review. The agent has no approval tool. The
    guard pins the first confirmed passkey itself and the site cannot replace
    it. The guard verifies the signature against its own copy of the request.
    A stored "approved" status alone grants nothing.
-4. **Collect.** Only the original caller can poll for the result. It can
-   receive one filtered batch before the original deadline, with no attachments
-   or reusable access token. Other filters, masking, detection and quotas
-   still apply. Denial or expiry returns no older mail.
+4. **Search, read, preview and revoke.** Only the original caller can claim the
+   approved lease (`grant_id`). Within the lease TTL and budgets, the agent can
+   run iterative searches (summaries only), read selected messages and inspect
+   sanitized attachment previews — strictly within the approved UTC window.
+   Security emails stay withheld, original unredacted files are never released,
+   and all normal filters, masking, detection and quotas still apply. The agent
+   revokes the lease as soon as the lookup finishes.
 
 [How approvals work and how to diagnose a wait](docs/approval.md)
 

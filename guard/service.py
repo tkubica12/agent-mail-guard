@@ -274,8 +274,10 @@ class Guard:
         return dict(subject=summary["subject"], attachments=summary["attachments"], skipped=[],
                     note="Inventory only. No attachment bytes.")
 
-    def _select(self, message_id, ids, *, original=False, fetch=True):
+    def _select(self, message_id, ids, *, original=False, fetch=True, allow=None):
         with self._message(_id(message_id)) as msg:
+            if allow is not None:
+                allow(msg)
             summary, body, _ = self._release(msg, reading=True)
             selected = {}
             if body is None:
@@ -293,14 +295,14 @@ class Guard:
                 selected[info["attachment_id"]] = index, info, item
         return msg, summary, selected
 
-    def _document(self, message_id, attachment_id, member_id, limit, *, original=False):
+    def _document(self, message_id, attachment_id, member_id, limit, *, original=False, allow=None):
         if not self.files_enabled or not (self.policy.originals if original else self.policy.attachments):
             raise NotFound()
         if not documents.valid_id(attachment_id) or (member_id is not None and not documents.valid_id(member_id)):
             raise UserError()
         if original and member_id is not None:
             raise NotFound()
-        msg, summary, selected = self._select(message_id, [attachment_id], original=original)
+        msg, summary, selected = self._select(message_id, [attachment_id], original=original, allow=allow)
         if summary.get("security_withheld"):
             return dict(status="withheld", security_category=summary["security_category"], security_withheld=True), None
         if attachment_id not in selected:

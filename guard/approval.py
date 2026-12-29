@@ -106,7 +106,8 @@ class Collection:
         stage = self.stage
         if code == 200:
             stage = "total"
-            outcome = status if status in ("pending", "completed", "denied", "expired", "consumed") else "error"
+            outcome = (status if status in ("pending", "approved", "completed", "denied", "expired", "consumed")
+                       else "error")
         else:
             outcome = self.failure or {400: "invalid", 404: "rejected", 409: "busy", 413: "invalid",
                                        422: "rejected", 429: "limited"}.get(code, "error")

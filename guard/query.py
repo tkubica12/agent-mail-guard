@@ -23,6 +23,7 @@ class Query:
     folders: list[str] = field(default_factory=list)
     anywhere: bool = False
     has_attachment: bool = False
+    filenames: list[tuple[bool, tuple[str, ...]]] = field(default_factory=list)
 
 
 def _date(op: str, value: str) -> str:
@@ -65,12 +66,15 @@ def _key(op: str, value: str):
     raise UserError()
 
 
-def parse_query(text: str) -> Query:
+def _parse(text: str, depth: int = 0, used: int = 0) -> tuple[Query, int]:
     quote(text)
     text = text.strip()
     query = Query()
-    pending = False
-    pos = count = 0
+    pending_or = False
+    pending_and = False
+    has_term = False
+    pos = 0
+    count = used
     while pos < len(text):
         match = TOKEN.match(text, pos)
         if not match:
@@ -80,17 +84,38 @@ def parse_query(text: str) -> Query:
         while pos < len(text) and text[pos].isspace():
             pos += 1
         op = (op or "").lower()
-        if not op and not neg and bare in ("OR", "|"):
-            if not query.keys or pending:
+        if not op and not neg and quoted is None and group is None and bare in ("OR", "|"):
+            if not query.keys or pending_or or pending_and:
                 raise UserError()
-            pending = True
+            pending_or = True
+            continue
+        if not op and not neg and quoted is None and group is None and bare == "AND":
+            if not has_term or pending_or or pending_and:
+                raise UserError()
+            pending_and = True
+            continue
+        if not op and group is not None:
+            if depth >= 1:
+                raise UserError()
+            sub, count = _parse(group, depth + 1, count)
+            if not sub.keys or sub.folders or sub.anywhere or sub.has_attachment or sub.filenames:
+                raise UserError()
+            key = sub.keys[0] if len(sub.keys) == 1 else ("and", *sub.keys)
+            if neg:
+                key = ("not", key)
+            if pending_or:
+                key = ("or", query.keys.pop(), key)
+                pending_or = False
+            query.keys.append(key)
+            pending_and = False
+            has_term = True
             continue
         values = re.split(r"\s+OR\s+|\s*\|\s*", group) if group else [quoted or bare]
         count += len(values)
         if count > 64 or not all(values):
             raise UserError()
         if op in ("in", "label", "has"):
-            if neg or pending:
+            if neg or pending_or:
                 raise UserError()
             for value in values:
                 if op == "has":
@@ -101,19 +126,37 @@ def parse_query(text: str) -> Query:
                     query.anywhere = True
                 else:
                     query.folders.append(value)
+            pending_and = False
+            has_term = True
+            continue
+        if op == "filename":
+            if pending_or:
+                raise UserError()
+            cleaned = tuple(v.strip('"') for v in values)
+            if not all(cleaned):
+                raise UserError()
+            query.filenames.append((bool(neg), cleaned))
+            pending_and = False
+            has_term = True
             continue
         key = _key(op, values[0].strip('"'))
         for value in values[1:]:
             key = ("or", key, _key(op, value.strip('"')))
         if neg:
             key = ("not", key)
-        if pending:
+        if pending_or:
             key = ("or", query.keys.pop(), key)
-            pending = False
+            pending_or = False
+        pending_and = False
+        has_term = True
         query.keys.append(key)
-    if pending:
+    if pending_or or pending_and:
         raise UserError()
-    return query
+    return query, count
+
+
+def parse_query(text: str) -> Query:
+    return _parse(text, 0, 0)[0]
 
 
 def render(key) -> str | None:
@@ -124,4 +167,6 @@ def render(key) -> str | None:
     operands = [render(child) for child in key[1:]]
     if None in operands:
         return None
+    if key[0] == "and":
+        return " ".join(f"({value})" if value.startswith(("OR ", "NOT ")) else value for value in operands)
     return key[0].upper() + "".join(f" ({value})" for value in operands)

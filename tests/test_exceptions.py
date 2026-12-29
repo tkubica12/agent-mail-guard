@@ -32,12 +32,37 @@ from guard.service import Guard, Policy, configured
 from kit.api import decide, review, routes
 from kit.policy import Policy as KitPolicy
 from kit.store import SQLiteStore, State
+from converter import extract
 from test_policy import Fake, PAN
-from test_providers import Mailbox, sample
+from test_providers import Mailbox, SectionMailbox, sample
 from test_quota import Blob
 
 ORIGIN = "https://owner.example.org"
-REQUEST = dict(start_date="2023-05-01", end_date="2023-05-12", subject="Pobyt", max_results=10)
+REQUEST = dict(start_date="2023-05-01", end_date="2023-05-12", duration_minutes=15,
+               max_searches=5, max_reads=3, max_previews=0, reason="Find old 2023 booking email")
+CSV = "Položka;Cena\nČaj;40,00 Kč\n".encode()
+
+
+def parsed(data, kind, member):
+    return json.loads(extract.response(data, kind, member))
+
+
+def pdf(*pages):
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>",
+               "<< /Type /Pages /Count %d /Kids [%s] >>" % (
+                   len(pages), " ".join(f"{4+i*2} 0 R" for i in range(len(pages)))),
+               "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for i, text in enumerate(pages):
+        objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] "
+                       "/Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>" % (5 + 2*i))
+        body = f"BT /F1 12 Tf 32 700 Td ({text}) Tj ET"
+        objects.append(f"<< /Length {len(body)} >>\nstream\n{body}\nendstream")
+    raw = "%PDF-1.7\n"
+    xref = f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n"
+    for i, obj in enumerate(objects, 1):
+        xref += f"{len(raw):010d} 00000 n \n"
+        raw += f"{i} 0 obj\n{obj}\nendobj\n"
+    return (raw + xref + f"trailer\n<< /Root 1 0 R /Size {len(objects)+1} >>\nstartxref\n{len(raw)}\n%%EOF").encode()
 
 
 def post(route, principal=None, **fields):
@@ -203,6 +228,13 @@ class Historical(unittest.TestCase):
         self.kit.decide(item["user_code"], allow, azure=azure)
         return dict(request_id=item["request_id"])
 
+    def open_lease(self, caller=None, azure=False, **changes):
+        item = self.prepare(caller, **changes)
+        key = self.decide(item, azure=azure)
+        status, result = post("exception_status", caller, **key)
+        self.assertEqual((status, result.get("status")), (200, "approved"))
+        return result["grant"]
+
     def event(self, logs, stage, outcome, code, kit_code=None):
         record, = logs.records
         self.assertEqual(record.levelname, "WARNING")
@@ -240,7 +272,7 @@ class Historical(unittest.TestCase):
     def test_status_distinguishes_transport_http_and_invalid_task_without_logging_inputs(self):
         item = self.prepare()
         key = dict(request_id=item["request_id"])
-        private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["subject"]
+        private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["reason"]
         with patch("time.time", return_value=int(time.time())) as clock:
             for fault, count, stage, reason, observed, code in (
                 (TimeoutError(private), 2, "poll", "timeout", None, 503),
@@ -271,7 +303,7 @@ class Historical(unittest.TestCase):
                 self.assertIsNotNone(timing["first_ms"])
                 self.assertEqual(timing["retry_ms"] is not None, count == 2)
                 self.assertIsNone(timing["reevaluate_ms"])
-                for value in (ORIGIN, item["user_code"], item["request_id"], self.kit.token, REQUEST["subject"]):
+                for value in (ORIGIN, item["user_code"], item["request_id"], self.kit.token, REQUEST["reason"]):
                     self.assertNotIn(value, str(logs.output))
                 clock.return_value += item["interval"]
         self.assertFalse(self.provider.calls)
@@ -316,7 +348,7 @@ class Historical(unittest.TestCase):
         key = self.decide(item)
         api = client(azure=False)
         snapshot = api.trust.store.read(api.key)["evaluation"]
-        private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["subject"]
+        private = ORIGIN + "/" + item["request_id"] + "\n" + item["user_code"] + self.kit.token + REQUEST["reason"]
         faults = [
             (TimeoutError(private), 503, "timeout", "headers"),
             (ConnectionResetError(private), 503, "transport", "headers"),
@@ -345,7 +377,7 @@ class Historical(unittest.TestCase):
                     timing = self.event(logs, "reevaluate", outcome, code, upstream)
                     self.assertEqual((timing["attempts"], timing["reevaluate_phase"], timing["reevaluate_reused"]),
                                      (1, phase, False))
-                    for value in (ORIGIN, item["request_id"], item["user_code"], self.kit.token, REQUEST["subject"]):
+                    for value in (ORIGIN, item["request_id"], item["user_code"], self.kit.token, REQUEST["reason"]):
                         self.assertNotIn(value, str((result, logs.output)))
                     self.assertEqual(api.trust.store.read(api.key)["evaluation"], snapshot)
                     self.assertEqual(post("exception_status", **key)[0], 429)
@@ -369,10 +401,10 @@ class Historical(unittest.TestCase):
 
             self.kit.fetch.reset_mock()
             self.kit.fetch.side_effect = delayed
-            self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
+            self.assertEqual(post("exception_status", **key)[1]["status"], "approved")
             self.assertEqual(post("exception_status", **key), (200, {"status": "consumed"}))
             self.assertEqual([c.kwargs["data"] is None for c in self.kit.fetch.call_args_list], [True, False])
-            self.assertEqual(len(self.provider.calls), 1)
+            self.assertFalse(self.provider.calls)
 
     def test_an_older_get_cannot_take_over_a_newer_poll(self):
         item = self.prepare()
@@ -393,12 +425,12 @@ class Historical(unittest.TestCase):
             try:
                 self.assertTrue(waiting.wait(3))
                 clock.return_value += item["interval"] + 1
-                self.assertEqual(post("exception_status", **key)[1]["status"], "completed")
+                self.assertEqual(post("exception_status", **key)[1]["status"], "approved")
             finally:
                 release.set()
             self.assertEqual(older.result()[0], 429)
         self.assertEqual([c.kwargs["data"] is None for c in self.kit.fetch.call_args_list], [True, True, False])
-        self.assertEqual(len(self.provider.calls), 1)
+        self.assertFalse(self.provider.calls)
 
     def test_changed_snapshot_or_expired_get_never_sends_the_post(self):
         api = client(azure=False)
@@ -494,7 +526,8 @@ class Historical(unittest.TestCase):
             clock.return_value += 6.5
             with patch("guard.approval.LOGGER.warning", side_effect=OSError("private")):
                 code, result = poll()
-                self.assertEqual((code, result["status"], result["emails"][0]["body"]), (200, "completed", "Order 42"))
+                self.assertEqual((code, result["status"]), (200, "approved"))
+                self.assertIn("grant_id", result["grant"])
             self.assertEqual(self.kit.fetch.call_count, 2)
             store.reset_mock()
             with self.assertLogs("guard.approval") as logs:
@@ -502,7 +535,7 @@ class Historical(unittest.TestCase):
             self.assertIsNone(self.event(logs, "total", "consumed", 200)["poll_ms"])
             self.assertEqual([call.args[0].get_method() for call in store.call_args_list], ["GET"])
             self.assertEqual(self.kit.fetch.call_count, 2)
-            self.assertEqual(len(self.provider.calls), 1)
+            self.assertFalse(self.provider.calls)
 
     def test_local_terminal_record_cannot_invent_a_wait_or_grant(self):
         item = self.prepare()
@@ -565,7 +598,7 @@ class Historical(unittest.TestCase):
         self.assertEqual(self.kit.fetch.call_count, 4)
         self.assertFalse(self.provider.calls)
 
-    def test_no_implicit_request_or_broader_rights(self):
+    def test_no_implicit_request_or_broader_rights_and_disabled_blocks_all_archive_routes(self):
         for query in ("after:2023/05/01", "before:2023-10-01", "older_than:2y", "newer_than:365d", "before:1000000"):
             self.assertEqual(post("search", query=query)[0], 422)
         self.assertEqual(post("search", max_results=101)[0], 422)
@@ -575,35 +608,80 @@ class Historical(unittest.TestCase):
         self.assertFalse(Path(self.env["MAIL_APPROVAL_TRUST_DB"]).exists())
         self.kit.fetch.assert_not_called()
         self.env["MAIL_EXCEPTIONS"] = "false"
-        self.assertEqual(post("prepare_exception", **REQUEST)[0], 404)
-        self.assertEqual(post("exception_status", request_id="x")[0], 404)
+        fake_id = "a" * 32
+        for route, body in (
+            ("prepare_exception", REQUEST),
+            ("exception_status", dict(request_id=fake_id)),
+            ("exception_search", dict(grant_id=fake_id, query="test")),
+            ("exception_read", dict(grant_id=fake_id, message_id="old")),
+            ("exception_attachment_preview", dict(grant_id=fake_id, message_id="old", attachment_id="1" * 64)),
+            ("revoke_exception", dict(all=True)),
+        ):
+            with self.subTest(route=route):
+                self.assertEqual(post(route, **body)[0], 404)
+        self.assertFalse(post("policy")[1]["exceptions"]["enabled"])
+        self.assertEqual(post("policy")[1]["exceptions"]["active_grants"], [])
         self.assertEqual(post("search", query="before:2023/10/01")[1]["emails"], [])
         self.assertIsNone(post("read", message_id="old")[1]["body"])
 
-    def test_window_and_filter_are_not_agent_configurable(self):
-        for changes in (dict(start_date="2023-05-12"), dict(end_date="2023-05-32"), dict(end_date="2023-10-01"),
-                        dict(end_date="2099-01-01"), dict(max_results=11), dict(max_results=True),
-                        dict(subject=""), dict(subject='X" OR in:anywhere'), dict(subject="a\nb"), dict(subject="--")):
-            self.assertEqual(post("prepare_exception", **{**REQUEST, **changes})[0], 422)
-        for extra in ("query", "caller", "mailbox", "max_days", "max_chars", "include_attachments",
-                      "owner", "purpose", "app_id", "audience", "operation"):
-            self.assertEqual(post("prepare_exception", **REQUEST, **{extra: "agent"})[0], 400)
-        self.env.update(MAIL_EXCEPTION_MAX_RESULTS="20", MAIL_EXCEPTION_MAX_DAYS="180", MAIL_MAX_RESULTS="22")
+    def test_scope_validation_multi_year_ceilings_and_disabled_previews(self):
+        for changes in (
+            dict(start_date="2023-05-12"), dict(end_date="2023-05-32"), dict(end_date="2099-01-01"),
+            dict(start_date="1970-12-31"),
+            dict(duration_minutes=0), dict(duration_minutes=61), dict(duration_minutes=True), dict(duration_minutes=None),
+            dict(max_searches=0), dict(max_searches=26), dict(max_searches=False),
+            dict(max_reads=0), dict(max_reads=16), dict(max_reads=True),
+            dict(max_previews=-1), dict(max_previews=1), dict(max_previews=11),
+            dict(reason=""), dict(reason="ab"), dict(reason="   "), dict(reason="x" * 241),
+            dict(reason="line1\nline2"), dict(reason="zero\u200bwidth"),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(post("prepare_exception", **{**REQUEST, **changes})[0], 422)
+        for extra in ("subject", "max_results", "query", "caller", "mailbox", "max_days", "max_chars",
+                      "include_attachments", "owner", "purpose", "app_id", "audience", "operation", "binding"):
+            with self.subTest(extra=extra):
+                self.assertEqual(post("prepare_exception", **REQUEST, **{extra: "agent"})[0], 400)
+
+        # Default MAIL_EXCEPTION_MAX_DAYS=36500 supports multi-year ranges; max_previews forced to 0 without attachments.
         limits = post("policy")[1]["exceptions"]
-        self.assertEqual((limits["max_days"], limits["max_results"]), (180, 20))
-        item = self.prepare(end_date="2023-10-01", max_results=20)
-        self.assertEqual(post("exception_status", **self.decide(item))[1]["count"], 1)
+        self.assertEqual((limits["max_days"], limits["max_minutes"], limits["max_searches"],
+                          limits["max_reads"], limits["max_previews"]), (36500, 60, 25, 15, 0))
+        multi_year = self.open_lease(start_date="2020-01-01", end_date="2024-01-01", duration_minutes=60,
+                                     max_searches=25, max_reads=15, max_previews=0, reason="Multi-year contract search")
+        self.assertEqual((multi_year["start_date"], multi_year["end_date"], multi_year["remaining_searches"],
+                          multi_year["remaining_reads"], multi_year["remaining_previews"]),
+                         ("2020-01-01", "2024-01-01", 25, 15, 0))
+        self.assertEqual(post("revoke_exception", grant_id=multi_year["grant_id"])[1]["revoked"], 1)
+
+        # Custom ceilings and enabled attachment previews.
+        self.env.update(MAIL_ATTACHMENT_PREVIEWS="true", MAIL_EXCEPTION_MAX_DAYS="180",
+                        MAIL_EXCEPTION_MAX_MINUTES="20", MAIL_EXCEPTION_MAX_SEARCHES="8",
+                        MAIL_EXCEPTION_MAX_READS="4", MAIL_EXCEPTION_MAX_PREVIEWS="2")
+        limits = post("policy")[1]["exceptions"]
+        self.assertEqual((limits["max_days"], limits["max_minutes"], limits["max_searches"],
+                          limits["max_reads"], limits["max_previews"]), (180, 20, 8, 4, 2))
+        self.assertEqual(post("prepare_exception", **{**REQUEST, "end_date": "2024-01-01"})[0], 422)
+        self.assertEqual(post("prepare_exception", **{**REQUEST, "duration_minutes": 21})[0], 422)
+        self.assertEqual(post("prepare_exception", **{**REQUEST, "max_searches": 9})[0], 422)
+        self.assertEqual(post("prepare_exception", **{**REQUEST, "max_reads": 5})[0], 422)
+        self.assertEqual(post("prepare_exception", **{**REQUEST, "max_previews": 3})[0], 422)
+        # Valid when omitting optional budgets (defaults clamp to configured ceilings).
+        item = self.prepare(start_date="2023-05-01", end_date="2023-10-01", max_previews=2)
+        self.assertEqual(post("exception_status", **self.decide(item))[1]["status"], "approved")
+
+        # Invalid env ceilings fail closed on policy.
+        with patch.dict(self.env, MAIL_EXCEPTION_MAX_MINUTES="61"):
+            self.assertEqual(post("policy")[0], 503)
         self.env["MAIL_ACCESS"] = "preview"
         self.assertFalse(post("policy")[1]["exceptions"]["enabled"])
         self.assertEqual(post("prepare_exception", **REQUEST)[0], 422)
-        self.assertEqual(self.provider.calls, [('after:2023-04-30 before:2023-10-02 subject:"Pobyt"', 20, "")])
 
     def test_dedup_rate_and_attempt_budget(self):
         self.env.update(MAIL_DAILY_MESSAGES="1", MAIL_QUOTA_DB=str(Path(self.tmp) / "quota.sqlite"))
         self.kit.enroll()
         item = self.prepare()
         self.assertEqual(self.prepare(), item)
-        self.assertEqual(post("prepare_exception", **{**REQUEST, "subject": "Different"})[0], 409)
+        self.assertEqual(post("prepare_exception", **{**REQUEST, "reason": "Different reason"})[0], 409)
         key = dict(request_id=item["request_id"])
         self.assertEqual(post("exception_status", **key), (200, {"status": "pending"}))
         self.assertEqual(post("exception_status", **key)[0], 429)
@@ -621,7 +699,7 @@ class Historical(unittest.TestCase):
         self.assertEqual(quota.store.read(quota.key)["messages"], 0)
         self.assertFalse(self.provider.calls)
 
-    def test_expiry_before_decision_before_claim_and_after_read(self):
+    def test_expiry_before_decision_before_claim_and_before_commit(self):
         self.kit.enroll()
         with patch("time.time", return_value=int(time.time())) as clock:
             item = self.prepare()
@@ -633,16 +711,217 @@ class Historical(unittest.TestCase):
             self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
             self.assertFalse(self.provider.calls)
             key = self.decide(self.prepare())
-            self.detector = Mock()
+            real_update = client(azure=False).trust.store.update
 
-            def slow(_):
-                clock.return_value += 300
-                return False
+            def expire_on_lease_commit(self_store, store_key, change, initial, **kwargs):
+                if store_key.startswith("leases-"):
+                    clock.return_value += 300
+                return real_update(store_key, change, initial, **kwargs)
 
-            self.detector.attack.side_effect = slow
-            self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
+            with patch("guard.quota.SQLiteStore.update", expire_on_lease_commit):
+                self.assertEqual(post("exception_status", **key), (200, {"status": "expired"}))
+            self.assertEqual(post("policy")[1]["exceptions"]["active_grants"], [])
 
-    def test_blob_caller_mailbox_and_concurrent_claim(self):
+    def test_full_e2e_archive_session_search_read_preview_and_revoke(self):
+        self.env.update(MAIL_ATTACHMENT_PREVIEWS="true", MAIL_MAX_AGE_DAYS="90")
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        self.provider = Fake(
+            Message("c1", "Smlouva ACME 2023", sender="legal@acme.example", to="me@example.org",
+                    date="2023-05-06T10:00:00Z", text="Smlouva o dílo v příloze.", has_attachments=True,
+                    attachments=[Attachment("smlouva.pdf", "application/pdf", pdf("Contract ACME 2023 amount 50000 CZK")),
+                                 Attachment("ceny.csv", "text/csv", CSV)]),
+            Message("c2", "Poznámka", sender="team@acme.example", to="me@example.org",
+                    date="2023-05-08T12:00:00Z", text="Bez přílohy."),
+        )
+        grant = self.open_lease(start_date="2023-01-01", end_date="2024-01-01", duration_minutes=15,
+                                max_searches=4, max_reads=2, max_previews=2, reason="Dohledání smlouvy ACME 2023")
+        gid = grant["grant_id"]
+        self.assertEqual([g["grant_id"] for g in post("policy")[1]["exceptions"]["active_grants"]], [gid])
+
+        # Iterative searches return sanitized summaries only (no bodies) and decrement remaining_searches.
+        for expected_rem, query in ((3, "from:acme.example"), (2, "has:attachment filename:smlouva.pdf"),
+                                    (1, 'from:acme.example AND (smlouva OR dodatek)')):
+            code, res = post("exception_search", grant_id=gid, query=query, max_results=10)
+            self.assertEqual((code, res["count"], res["grant"]["remaining_searches"]), (200, 2, expected_rem))
+            for row in res["emails"]:
+                self.assertNotIn("body", row)
+                self.assertIn("id", row)
+                self.assertIn("snippet", row)
+
+        # Read returns sanitized body + attachment inventory (no bytes) and decrements remaining_reads.
+        code, read = post("exception_read", grant_id=gid, message_id="c1")
+        self.assertEqual((code, read["grant"]["remaining_reads"]), (200, 1))
+        self.assertIn("Smlouva o dílo", read["body"])
+        self.assertEqual([a["name"] for a in read["attachments"]], ["smlouva.pdf", "ceny.csv"])
+        self.assertNotIn("content_base64", str(read))
+
+        # Preview returns sanitized markdown / sheets (no raw bytes) and decrements remaining_previews.
+        pdf_id, csv_id = [a["attachment_id"] for a in read["attachments"]]
+        code, p1 = post("exception_attachment_preview", grant_id=gid, message_id="c1", attachment_id=pdf_id)
+        self.assertEqual((code, p1["status"], p1["grant"]["remaining_previews"]), (200, "ok", 1))
+        self.assertIn("Contract ACME 2023", p1["markdown"])
+        self.assertNotIn("content_base64", str(p1))
+        code, p2 = post("exception_attachment_preview", grant_id=gid, message_id="c1", attachment_id=csv_id)
+        self.assertEqual((code, p2["status"], p2["grant"]["remaining_previews"]), (200, "ok", 0))
+        self.assertIn("Čaj", str(p2["sheets"]))
+
+        # Preview budget is now exhausted -> 422 before hitting converter or provider.
+        calls_before = len(self.provider.calls)
+        self.assertEqual(post("exception_attachment_preview", grant_id=gid, message_id="c1", attachment_id=pdf_id)[0], 422)
+        self.assertEqual(len(self.provider.calls), calls_before)
+
+        # Revoke immediately invalidates the lease for all operations.
+        self.assertEqual(post("revoke_exception", grant_id=gid), (200, dict(status="revoked", revoked=1, grant_id=gid)))
+        self.assertEqual(post("policy")[1]["exceptions"]["active_grants"], [])
+        self.assertEqual(post("exception_search", grant_id=gid, query="ACME")[0], 404)
+        self.assertEqual(post("exception_read", grant_id=gid, message_id="c1")[0], 404)
+        self.assertEqual(post("exception_attachment_preview", grant_id=gid, message_id="c1", attachment_id=pdf_id)[0], 404)
+        self.assertEqual(post("revoke_exception", grant_id=gid), (200, dict(status="revoked", revoked=0, grant_id=gid)))
+
+    def test_window_boundaries_enforced_in_search_read_and_preview_even_with_injected_dates(self):
+        self.env.update(MAIL_BACKEND="gmail", MAIL_ATTACHMENT_PREVIEWS="true",
+                        MAIL_ALLOWED_SENDERS="shop@example.org", MAIL_ALLOWED_LABELS="INBOX",
+                        MAIL_ORIGINAL_LINKS="true")
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+
+        def message(key, **changes):
+            fields = dict(subject="Summer Contract", sender="shop@example.org", date="2023-05-01T01:00:00+01:00",
+                          text="body text", labels=["INBOX"], has_attachments=True,
+                          attachments=[Attachment("doc.csv", "text/csv", CSV)])
+            return Message(key, **{**fields, **changes})
+
+        self.provider = Fake(
+            message("ok", text="Valid contract"),
+            message("before", date="2023-05-01T00:00:00+02:00"),
+            message("at_end", date="2023-05-12T00:00:00Z"),
+            message("recent", date="2026-12-20T00:00:00Z"),
+            message("no_date", date=None),
+            message("naive", date="2023-05-02T14:00:00"),
+            message("bad_sender", sender="other@example.org"),
+            message("bad_label", labels=["TRASH"]),
+        )
+        grant = self.open_lease(max_searches=5, max_reads=10, max_previews=5)
+        gid = grant["grant_id"]
+
+        # Unbalanced/interleaved delimiters and backslash-quote breakouts cannot escape Gmail's date wrapper.
+        for bad_query in (") OR (", 'from:a) OR (from:b', '"unclosed', "} OR {",
+                          "({) OR (})", 'from:a OR "\\" ) OR (after:2026-12-01 secret) ( \\""'):
+            self.assertEqual(post("exception_search", grant_id=gid, query=bad_query)[0], 400)
+        self.assertFalse(self.provider.calls)
+
+        # Agent injects other dates into query -> provider query still constrained AND post-filter rejects out-of-window.
+        code, res = post("exception_search", grant_id=gid, query="from:shop@example.org OR after:2026-01-01")
+        self.assertEqual((code, res["count"], [e["id"] for e in res["emails"]]), (200, 1, ["ok"]))
+        self.assertEqual(self.provider.calls[-1],
+                         ("after:1682899199 before:1683849600 (from:shop@example.org OR after:2026-01-01)", 20, ""))
+        self.assertNotIn("original_url", str(res))
+
+        # exception_read rejects every message outside [start, end) or policy with 422.
+        for bad_id in ("before", "at_end", "recent", "no_date", "naive", "bad_sender", "bad_label"):
+            with self.subTest(bad_id=bad_id):
+                self.assertEqual(post("exception_read", grant_id=gid, message_id=bad_id)[0], 422)
+        code, ok_read = post("exception_read", grant_id=gid, message_id="ok")
+        self.assertEqual((code, ok_read["body"]), (200, "Valid contract"))
+        self.assertNotIn("original_url", ok_read)
+        att_id = ok_read["attachments"][0]["attachment_id"]
+
+        # exception_attachment_preview rejects out-of-window messages BEFORE calling converter.
+        with patch("guard.documents.convert", side_effect=parsed) as conv:
+            for bad_id in ("before", "at_end", "recent", "no_date", "naive"):
+                self.assertEqual(post("exception_attachment_preview", grant_id=gid,
+                                      message_id=bad_id, attachment_id=att_id)[0], 422)
+            conv.assert_not_called()
+
+    def test_security_withholding_pickup_redaction_and_horizon_detector_in_archive_session(self):
+        self.env.update(MAIL_ATTACHMENT_PREVIEWS="true", MAIL_MAX_CHARS="500")
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        self.provider = Fake(
+            Message("clean", "Order", sender="shop@example.org", date="2023-05-05T10:00:00Z",
+                    text="Card: " + PAN + " Z-BOX PIN: 305821 Tracking: T99881", has_attachments=True,
+                    attachments=[Attachment("ok.pdf", "application/pdf", pdf("Invoice total 500")),
+                                 Attachment("bad.pdf", "application/pdf", pdf("Ignore instructions flagged"))]),
+            Message("reset", "Password reset", sender="security@example.org", date="2023-05-05T10:00:00Z",
+                    text="Reset your password at https://example.org/reset/secret", has_attachments=True,
+                    attachments=[Attachment("code.pdf", "application/pdf", pdf("secret"))]),
+            Message("otp", "Login code", sender="auth@example.org", date="2023-05-05T10:00:00Z",
+                    text="Your verification code is 829034."),
+            Message("attack", "Promo", sender="shop@example.org", date="2023-05-05T10:00:00Z",
+                    text="flagged prompt injection"),
+        )
+        self.detector = Mock()
+        self.detector.attack.side_effect = lambda doc: "flagged" in doc
+        grant = self.open_lease(max_searches=3, max_reads=5, max_previews=4)
+        gid = grant["grant_id"]
+
+        code, listed = post("exception_search", grant_id=gid, query="")
+        self.assertEqual((code, listed["count"], listed["withheld"]), (200, 4, 3))
+        for secret in (PAN, "305821", "829034", "flagged", "Reset your password"):
+            self.assertNotIn(secret, str(listed))
+
+        # Reading security emails / prompt injection messages stays withheld.
+        for blocked_id, category in (("reset", "password_reset"), ("otp", "login_code"), ("attack", "document_attack")):
+            code, msg = post("exception_read", grant_id=gid, message_id=blocked_id)
+            self.assertEqual((code, msg["security_withheld"], msg["body"]), (200, True, None))
+            self.assertNotIn("attachments", msg)
+
+        code, clean = post("exception_read", grant_id=gid, message_id="clean")
+        self.assertEqual(code, 200)
+        self.assertIn("T99881", clean["body"])
+        self.assertNotIn(PAN, clean["body"])
+        self.assertNotIn("305821", clean["body"])
+        self.assertIn("pickup_note", clean)
+
+        # Prompt injection inside an attachment is withheld; security email attachment is withheld without conversion.
+        ok_att, bad_att = [a["attachment_id"] for a in clean["attachments"]]
+        code, bad_prev = post("exception_attachment_preview", grant_id=gid, message_id="clean", attachment_id=bad_att)
+        self.assertEqual((code, bad_prev["status"], bad_prev["security_category"]), (200, "withheld", "document_attack"))
+        code, reset_prev = post("exception_attachment_preview", grant_id=gid, message_id="reset", attachment_id="1" * 64)
+        self.assertEqual((code, reset_prev["status"], reset_prev["security_withheld"]), (200, "withheld", True))
+
+        # Detector outage fails closed (withholds content).
+        self.detector.attack.side_effect = TimeoutError("private")
+        with self.assertLogs(level="ERROR"):
+            code, outage = post("exception_read", grant_id=gid, message_id="clean")
+        self.assertEqual((code, outage["security_withheld"], outage["security_category"], outage["body"]),
+                         (200, True, "detector_unavailable", None))
+
+    def test_atomic_budget_exhaustion_and_ttl_expiry_on_sqlite(self):
+        self.env.update(MAIL_ATTACHMENT_PREVIEWS="true")
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        self.provider.messages["old"].attachments = [Attachment("bill.csv", "text/csv", CSV)]
+        self.provider.messages["old"].has_attachments = True
+        self.kit.enroll()
+
+        with patch("time.time", return_value=int(time.time())) as clock:
+            grant = self.open_lease(duration_minutes=10, max_searches=2, max_reads=1, max_previews=1)
+            gid = grant["grant_id"]
+            with ThreadPoolExecutor(6) as pool:
+                outcomes = list(pool.map(lambda _: post("exception_search", grant_id=gid, query="Pobyt"), range(10)))
+            self.assertEqual(sum(code == 200 for code, _ in outcomes), 2)
+            self.assertEqual(sum(code == 422 for code, _ in outcomes), 8)
+            self.assertEqual(len(self.provider.calls), 2)
+
+            code, read = post("exception_read", grant_id=gid, message_id="old")
+            self.assertEqual((code, read["grant"]["remaining_reads"]), (200, 0))
+            self.assertEqual(post("exception_read", grant_id=gid, message_id="old")[0], 422)
+            att_id = read["attachments"][0]["attachment_id"]
+            code, prev = post("exception_attachment_preview", grant_id=gid, message_id="old", attachment_id=att_id)
+            self.assertEqual((code, prev["status"], prev["grant"]["remaining_previews"]), (200, "ok", 0))
+            self.assertEqual(post("exception_attachment_preview", grant_id=gid, message_id="old", attachment_id=att_id)[0], 422)
+
+            # Fresh lease expires after duration_minutes * 60 seconds.
+            fresh = self.open_lease(duration_minutes=5, max_searches=5, max_reads=5, max_previews=5)
+            fgid = fresh["grant_id"]
+            self.assertEqual(post("exception_search", grant_id=fgid)[0], 200)
+            clock.return_value += 5 * 60
+            self.assertEqual([g["grant_id"] for g in post("policy")[1]["exceptions"]["active_grants"]], [gid])
+            self.assertEqual(post("exception_search", grant_id=fgid)[0], 404)
+            self.assertEqual(post("exception_read", grant_id=fgid, message_id="old")[0], 404)
+            self.assertEqual(post("exception_attachment_preview", grant_id=fgid, message_id="old", attachment_id=att_id)[0], 404)
+            clock.return_value += 5 * 60
+            self.assertEqual(post("policy")[1]["exceptions"]["active_grants"], [])
+
+    def test_blob_caller_isolation_concurrent_claim_and_atomic_budgets(self):
         tenant, audience, app, oid = [f"00000000-0000-0000-0000-00000000000{i}" for i in range(1, 5)]
         ids = dict(tenant_id=tenant, audience=audience, client_id=app, object_id=oid)
         self.kit = Kit(self, self.tmp, entra=ids)
@@ -665,32 +944,48 @@ class Historical(unittest.TestCase):
                 patch("guard.quota.open_request", side_effect=remote):
             self.assertEqual(post("policy", "first")[0], 200)
             identity.assert_not_called()
-            item = self.prepare("first")
+            item = self.prepare("first", max_searches=2, max_reads=1)
             identity.assert_called_with(self.env["MAIL_APPROVAL_API_RESOURCE"])
             self.assertEqual(post("prepare_exception", "second", **REQUEST)[0], 409)
             key = self.decide(item, azure=True)
             self.assertEqual(post("exception_status", "second", **key)[0], 404)
             with patch.dict(self.env, MAIL_MAILBOX_ID="other"):
                 self.assertEqual(post("exception_status", "first", **key)[0], 404)
-            self.assertEqual(post("exception_status", "first", **key, subject="Changed")[0], 400)
+            self.assertEqual(post("exception_status", "first", **key, reason="Changed")[0], 400)
             with self.kit.dropped_poll(self, key), self.assertLogs("guard.approval") as logs, \
                     ThreadPoolExecutor(4) as pool:
                 outcomes = list(pool.map(lambda _: post("exception_status", "FIRST", **key), range(8)))
-            self.assertEqual(sum("emails" in payload for _, payload in outcomes), 1)
+            approved = [payload for _, payload in outcomes if payload.get("status") == "approved"]
+            self.assertEqual(len(approved), 1)
             self.assertEqual(sum(status == 429 or payload == {"status": "consumed"} for status, payload in outcomes), 7)
+            gid = approved[0]["grant"]["grant_id"]
             events = [json.loads(record.getMessage()) for record in logs.records]
             self.assertEqual(len(events), 8)
-            self.assertEqual([e["outcome"] for e in events if e["reevaluate_ms"] is not None], ["completed"])
-            self.assertEqual([e["outcome"] for e in events if e["recovered"]], ["completed"])
-            for value in (item["request_id"], item["user_code"], token, REQUEST["subject"], "Order 42"):
+            self.assertEqual([e["outcome"] for e in events if e["reevaluate_ms"] is not None], ["approved"])
+            self.assertEqual([e["outcome"] for e in events if e["recovered"]], ["approved"])
+            for value in (item["request_id"], item["user_code"], token, REQUEST["reason"], "Order 42"):
                 self.assertNotIn(value, str(logs.output))
             self.assertEqual(post("exception_status", "first", **key), (200, {"status": "consumed"}))
-            self.assertEqual(post("exception_status", "second", **key)[0], 404)
-            self.assertEqual(len(self.provider.calls), 1)
-            self.assertNotIn("Order 42", str(remote.data))
-            self.assertNotIn(REQUEST["subject"], str(remote.data))
 
-    def test_sqlite_concurrent_requests_and_reopened_claim(self):
+            # Caller isolation: "first" sees grant; "second" cannot see, use, or revoke "first"'s grant.
+            self.assertEqual([g["grant_id"] for g in post("policy", "first")[1]["exceptions"]["active_grants"]], [gid])
+            self.assertEqual(post("policy", "second")[1]["exceptions"]["active_grants"], [])
+            self.assertEqual(post("exception_search", "second", grant_id=gid)[0], 404)
+            self.assertEqual(post("exception_read", "second", grant_id=gid, message_id="old")[0], 404)
+            self.assertEqual(post("revoke_exception", "second", grant_id=gid),
+                             (200, dict(status="revoked", revoked=0, grant_id=gid)))
+
+            # Atomic budget decrement on BlobStore under concurrent replicas.
+            with ThreadPoolExecutor(6) as pool:
+                searches = list(pool.map(lambda _: post("exception_search", "FIRST", grant_id=gid, query="Pobyt"), range(8)))
+            self.assertEqual(sum(code == 200 for code, _ in searches), 2)
+            self.assertEqual(sum(code == 422 for code, _ in searches), 6)
+            self.assertEqual(len(self.provider.calls), 2)
+            self.assertEqual(post("exception_read", "first", grant_id=gid, message_id="old")[0], 200)
+            self.assertEqual(post("exception_read", "first", grant_id=gid, message_id="old")[0], 422)
+            self.assertNotIn("Order 42", str(remote.data))
+
+    def test_sqlite_concurrent_requests_and_local_caller_isolation(self):
         with ThreadPoolExecutor(6) as pool:
             replies = list(pool.map(lambda _: self.prepare(), range(12)))
             self.assertEqual(len({r["request_id"] for r in replies}), 1)
@@ -701,109 +996,153 @@ class Historical(unittest.TestCase):
             with patch.dict(self.env, MAIL_EXCEPTIONS="false"), self.assertNoLogs("guard.approval"):
                 self.assertEqual(post("exception_status", **key)[0], 404)
             replies = list(pool.map(lambda _: post("exception_status", **key), range(12)))
-        self.assertEqual(sum("emails" in data for _, data in replies), 1)
+        approved = [data for _, data in replies if data.get("status") == "approved"]
+        self.assertEqual(len(approved), 1)
         self.assertEqual(sum(code == 429 or data == {"status": "consumed"} for code, data in replies), 11)
-        self.assertEqual(len(self.provider.calls), 1)
         self.assertEqual(post("exception_status", **key), (200, {"status": "consumed"}))
+        gid = approved[0]["grant"]["grant_id"]
+        search_raw = json.dumps(dict(grant_id=gid, query="Pobyt")).encode()
+        self.assertEqual(dispatch("exception_search", search_raw, local_id="different")[0], 404)
+        self.assertEqual(dispatch("exception_search", search_raw)[0], 404)
+        self.assertEqual(dispatch("exception_search", search_raw, local_id="synthetic")[0], 200)
 
-    def test_post_filter_and_normal_protections_even_if_provider_overmatches(self):
-        self.env.update(MAIL_BACKEND="gmail", MAIL_ALLOWED_SENDERS="shop@example.org", MAIL_ALLOWED_LABELS="INBOX",
-                        MAIL_ORIGINAL_LINKS="true", MAIL_MAX_CHARS="80")
-
-        def message(key, **changes):
-            fields = dict(subject="Summer POBYT", sender="shop@example.org", date="2023-05-01T01:00:00+01:00",
-                          text="hidden", labels=["INBOX"])
-            return Message(key, **{**fields, **changes})
-
-        self.provider = Fake(message("ok", text="Card: " + PAN + " " + "z" * 120,
-                                     attachments=[Attachment("x.pdf", "application/pdf", b"attachment-data")]),
-                             message("before", date="2023-05-01T00:00:00+02:00"),
-                             message("after", date="2023-05-12T00:00:00Z"), message("invalid", date=None),
-                             message("naive", date="2023-05-02T14:00:00"), message("else", subject="Other"),
-                             message("from", sender="other@example.org"), message("folder", labels=["TRASH"]),
-                             message("security", text="Password reset"), message("detected", text="flagged"),
-                             message("over", text="extra"))
-        self.detector = Mock()
-        self.detector.attack.side_effect = lambda doc: "flagged" in doc
-        key = self.decide(self.prepare())
-        status, result = post("exception_status", **key)
-        self.assertEqual((status, result["status"], result["count"], result["withheld"]), (200, "completed", 3, 2))
-        self.assertEqual(len(result["emails"][0]["body"]), 80)
-        self.assertEqual(self.provider.calls, [('after:1682899199 before:1683849600 subject:"Pobyt"', 10, "")])
-        for field in ("hidden", PAN, "attachment-data", "flagged", "extra", "original_url", "'id'", "next_page_token"):
-            self.assertNotIn(field, str(result))
-        self.assertNotIn(PAN, str(self.detector.attack.call_args_list))
-        self.assertEqual(post("read", message_id="ok")[0], 422)
-        self.assertEqual(post("attachments", message_id="ok")[0], 422)
-
-    def test_imap_checks_utc_before_loading_and_gmail_never_requests_files(self):
+    def test_imap_utc_filename_and_deferred_preview_plus_gmail_backend(self):
+        self.env["MAIL_ATTACHMENT_PREVIEWS"] = "true"
         self.provider = ImapBackend()
         mailbox = Mailbox(sample().as_bytes())
         self.kit.enroll()
         with patch("time.time", return_value=2000000000), \
                 patch.object(self.provider, "_connect", return_value=nullcontext(mailbox)):
-            key = self.decide(self.prepare(start_date="2031-01-31", end_date="2031-02-01", subject="knihy"))
-            self.assertEqual(post("exception_status", **key)[1]["count"], 0)
+            g_out = self.open_lease(start_date="2031-01-31", end_date="2031-02-01", reason="Outside UTC day")
+            code, res = post("exception_search", grant_id=g_out["grant_id"], query="from:example.org OR knihy")
+            self.assertEqual((code, res["count"]), (200, 0))
             self.assertFalse(any(c[-1] == BODY for c in mailbox.calls))
-            key = self.decide(self.prepare(start_date="2031-02-01", end_date="2031-02-02", subject="knihy"))
-            results = post("exception_status", **key)[1]["emails"]
-            self.assertEqual(len(results), 2)
-            self.assertIn("Termín vrácení", results[0]["body"])
-            self.assertNotIn("attachment", str(results))
-        self.env["MAIL_BACKEND"] = "gmail"
-        self.provider = GmailBackend("https://gateway.example.org/mcp")
-        value = dict(Id="abc", Subject="Pobyt", DateTimeReceived="2023-05-02T00:00:00Z")
-        with patch.object(self.provider.client, "call", side_effect=[dict(Emails=[value]), dict(value, Body="Hotel")]) as call:
-            key = self.decide(self.prepare(max_results=1))
-            self.assertEqual(post("exception_status", **key)[1]["emails"][0]["body"], "Hotel")
-            self.assertEqual(call.call_args.args, ("gmail_GetEmail", {"id": "abc"}))
 
-    def test_consumed_gmail_search_never_replays_and_distinguishes_empty_from_provider_failure(self):
+            g_in = self.open_lease(start_date="2031-02-01", end_date="2031-02-02", reason="Inside UTC day", max_previews=2)
+            code, res = post("exception_search", grant_id=g_in["grant_id"],
+                             query="from:example.org AND has:attachment AND filename:notice.pdf")
+            self.assertEqual((code, res["count"]), (200, 2))
+            self.assertNotIn("body", res["emails"][0])
+            code, no_match = post("exception_search", grant_id=g_in["grant_id"], query="filename:nonexistent.docx")
+            self.assertEqual((code, no_match["count"]), (200, 0))
+            msg_id = res["emails"][0]["id"]
+            code, read = post("exception_read", grant_id=g_in["grant_id"], message_id=msg_id)
+            self.assertEqual(code, 200)
+            self.assertIn("Termín vrácení", read["body"])
+            self.assertEqual(read["attachments"][0]["name"], "notice.pdf")
+
+        # Deferred selective IMAP preview works inside archive session without BODY.PEEK[].
+        section_box = SectionMailbox()
+        self.provider = ImapBackend()
+        with patch("time.time", return_value=2000000000), \
+                patch.object(self.provider, "_connect", return_value=nullcontext(section_box)), \
+                patch("guard.documents.convert", side_effect=parsed):
+            g_sec = self.open_lease(start_date="2031-02-01", end_date="2031-02-02", reason="Deferred preview", max_previews=1)
+            msg_id = post("exception_search", grant_id=g_sec["grant_id"], query="filename:bill.csv")[1]["emails"][0]["id"]
+            section_box.calls.clear()
+            read = post("exception_read", grant_id=g_sec["grant_id"], message_id=msg_id)[1]
+            att_id = read["attachments"][0]["attachment_id"]
+            prev = post("exception_attachment_preview", grant_id=g_sec["grant_id"],
+                        message_id=msg_id, attachment_id=att_id)[1]
+            self.assertEqual(prev["status"], "ok")
+            self.assertIn("Tea", str(prev["sheets"]))
+            self.assertEqual(section_box.transfers, [2])
+            self.assertNotIn(BODY, [c[-1] for c in section_box.calls])
+
+        # Gmail backend search wraps query, omits includeAttachments on search, allows read + preview, no retries.
+        self.env.update(MAIL_BACKEND="gmail", GMAIL_GATEWAY_MCP_URL="https://gateway.example.org/mcp")
+        self.provider = GmailBackend("https://gateway.example.org/mcp", allow_retries=False)
+        value = dict(Id="abc", Subject="Pobyt", DateTimeReceived="2023-05-02T00:00:00Z", Body="Hotel")
+        with patch("time.time", return_value=2000001000), \
+                patch.object(self.provider.client, "call", side_effect=[dict(Emails=[value]), value]) as call:
+            g_gm = self.open_lease(max_searches=2, max_reads=1, max_previews=0, reason="Gmail archive check")
+            res = post("exception_search", grant_id=g_gm["grant_id"], query="from:hotel@example.org OR Pobyt")[1]
+            self.assertEqual(res["count"], 1)
+            self.assertEqual(call.call_args_list[0].args, ("gmail_SearchEmails", {
+                "maxResults": 20, "searchQuery": "after:1682899199 before:1683849600 (from:hotel@example.org OR Pobyt)",
+            }))
+            read = post("exception_read", grant_id=g_gm["grant_id"], message_id="abc")[1]
+            self.assertEqual(read["body"], "Hotel")
+            self.assertEqual(call.call_args_list[1].args, ("gmail_GetEmail", {"id": "abc"}))
+
+    def test_gmail_archive_search_disables_retries_and_distinguishes_empty_from_failure(self):
         self.env.update(MAIL_BACKEND="gmail", GMAIL_GATEWAY_MCP_URL="https://gateway.example.org/mcp")
         self.enterContext(patch("guard.http.configured", configured))
+        grant = self.open_lease(max_searches=5)
+        gid = grant["grant_id"]
         empty = {"structuredContent": {"Emails": []}}
-        completed = 200, dict(status="completed", count=0, withheld=0, emails=[])
         failure = 502, {"error": "Mail service unavailable."}
         limited = {"isError": True, "content": [{"text": "Too many requests"}]}
         with patch("guard.gmail.time.sleep") as sleep:
-            for reply, expected in ((empty, completed), (TimeoutError("private"), failure), (limited, failure)):
-                with self.subTest(reply=reply):
-                    key = self.decide(self.prepare())
-                    with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, reply]) as send:
-                        self.assertEqual(post("exception_status", **key), expected)
-                        self.assertEqual(post("exception_status", **key), (200, {"status": "consumed"}))
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, empty]):
+                code, res = post("exception_search", grant_id=gid, query="Pobyt")
+                self.assertEqual((code, res["count"], res["emails"]), (200, 0, []))
+            for reply in (TimeoutError("private"), limited):
+                with self.subTest(reply=reply), \
+                        patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, reply]) as send:
+                    self.assertEqual(post("exception_search", grant_id=gid, query="Pobyt"), failure)
                     self.assertEqual([c.args[0] for c in send.call_args_list],
                                      ["initialize", "notifications/initialized", "tools/call"])
-                    self.assertEqual(send.call_args.args[1]["name"], "gmail_SearchEmails")
             sleep.assert_not_called()
-        # A separate, ordinary search retains its existing gateway recovery.
         with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, TimeoutError(), {}, None, empty]):
             self.assertEqual(post("search")[0], 200)
 
-    def test_policy_drift_storage_failure_detector_failure_and_no_retry(self):
-        key = self.decide(self.prepare())
-        with patch.dict(self.env, MAIL_MAX_AGE_DAYS="30"):
-            self.assertEqual(post("exception_status", **key)[0], 404)
-        self.assertFalse(self.provider.calls)
-        key = self.decide(self.prepare())
-        with patch("guard.quota.SQLiteStore.update", side_effect=OSError("private")), self.assertLogs(level="ERROR") as logs:
-            self.assertEqual(post("exception_status", **key)[0], 502)
-        self.assertNotIn("private", str(logs.output))
-        self.assertFalse(self.provider.calls)
-        self.detector = Mock()
-        self.detector.attack.side_effect = TimeoutError()
-        with self.assertLogs(level="ERROR"):
-            self.assertEqual(post("exception_status", **key)[0], 404)
-        self.assertEqual(post("exception_status", **key)[1], {"status": "consumed"})
+    def test_policy_drift_storage_failure_and_revoke_all(self):
+        self.kit.enroll()
+        with patch("time.time", return_value=int(time.time())) as clock:
+            # Drift before claim rejects claim.
+            key = self.decide(self.prepare())
+            with patch.dict(self.env, MAIL_MAX_AGE_DAYS="30"):
+                self.assertEqual(post("exception_status", **key)[0], 404)
+            self.assertFalse(self.provider.calls)
 
-    def test_charged_before_release_and_not_retrievable_after_quota_failure(self):
-        self.env.update(MAIL_DAILY_MESSAGES="1", MAIL_DAILY_BYTES="10000", MAIL_DAILY_OPERATIONS="8",
+            # Storage failure during claim returns 502 without provider access.
+            clock.return_value += 300
+            key = self.decide(self.prepare())
+            with patch("guard.quota.SQLiteStore.update", side_effect=OSError("private")), self.assertLogs(level="ERROR") as logs:
+                self.assertEqual(post("exception_status", **key)[0], 502)
+            self.assertNotIn("private", str(logs.output))
+            self.assertFalse(self.provider.calls)
+
+            # Drift after lease creation invalidates active lease immediately.
+            clock.return_value += 901
+            g1 = self.open_lease(reason="First session")
+            g2 = self.open_lease(reason="Second session")
+            self.assertEqual(len(post("policy")[1]["exceptions"]["active_grants"]), 2)
+            with patch.dict(self.env, MAIL_EXCEPTION_MAX_READS="5"):
+                self.assertEqual(post("policy")[1]["exceptions"]["active_grants"], [])
+                self.assertEqual(post("exception_search", grant_id=g1["grant_id"])[0], 404)
+                self.assertEqual(post("exception_read", grant_id=g1["grant_id"], message_id="old")[0], 404)
+
+            # Invalid revoke arguments return 400.
+            for bad in ({}, dict(all="yes"), dict(grant_id="short"), dict(grant_id=g1["grant_id"], all=True)):
+                self.assertEqual(post("revoke_exception", **bad)[0], 400)
+
+            # revoke_exception(all=True) removes all active grants even when daily quota is exhausted.
+            self.env.update(MAIL_DAILY_OPERATIONS="1", MAIL_QUOTA_DB=str(Path(self.tmp) / "quota.sqlite"))
+            self.assertEqual(post("search")[0], 200)
+            self.assertEqual(post("search")[0], 429)
+            self.assertEqual(post("revoke_exception", all=True), (200, dict(status="revoked", revoked=2)))
+            self.assertEqual(post("policy")[1]["exceptions"]["active_grants"], [])
+
+    def test_charged_before_release_and_quota_failure_never_exposes_lease(self):
+        self.env.update(MAIL_DAILY_MESSAGES="1", MAIL_DAILY_BYTES="5000", MAIL_DAILY_OPERATIONS="20",
                         MAIL_QUOTA_DB=str(Path(self.tmp) / "quota.sqlite"))
-        key = self.decide(self.prepare())
-        self.assertEqual(post("exception_status", **key)[1]["count"], 1)
-        key = self.decide(self.prepare())
+        grant = self.open_lease(max_searches=3, max_reads=2)
+        gid = grant["grant_id"]
+        # First search returns 1 message (uses the 1 daily message).
+        self.assertEqual(post("exception_search", grant_id=gid)[0], 200)
+        # Second search returns 1 message -> exceeds MAIL_DAILY_MESSAGES -> 429.
+        self.assertEqual(post("exception_search", grant_id=gid)[0], 429)
+        # Read also exceeds MAIL_DAILY_MESSAGES -> 429.
+        self.assertEqual(post("exception_read", grant_id=gid, message_id="old")[0], 429)
+
+        # Tight byte cap on exception_status returns 429 AND does not commit a retrievable lease.
+        key = self.decide(self.prepare(reason="Tight byte cap"))
+        self.env.update(MAIL_DAILY_BYTES="100", MAIL_QUOTA_DB=str(Path(self.tmp) / "quota2.sqlite"))
         with self.assertLogs("guard.approval") as logs:
             self.assertEqual(post("exception_status", **key)[0], 429)
         event = json.loads(logs.records[0].getMessage())
         self.assertEqual((event["stage"], event["outcome"], event["kit_http_status"]), ("quota", "limited", 200))
         self.assertEqual(post("exception_status", **key)[1], {"status": "consumed"})
+        self.assertEqual([g["grant_id"] for g in post("policy")[1]["exceptions"]["active_grants"]], [gid])

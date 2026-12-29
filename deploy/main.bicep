@@ -53,11 +53,20 @@ param approvalSiteClientId string = ''
 @description('Leave off during enrollment. Requires approvalOrigin and a nonzero maxAgeDays.')
 param historicalAccess bool = false
 @minValue(1)
-@maxValue(366)
-param exceptionMaxDays int = 31
+@maxValue(36500)
+param exceptionMaxDays int = 36500
 @minValue(1)
-@maxValue(100)
-param exceptionMaxResults int = 10
+@maxValue(60)
+param exceptionMaxMinutes int = 60
+@minValue(1)
+@maxValue(25)
+param exceptionMaxSearches int = 25
+@minValue(1)
+@maxValue(15)
+param exceptionMaxReads int = 15
+@minValue(0)
+@maxValue(10)
+param exceptionMaxPreviews int = 10
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: 'mg${uniqueString(resourceGroup().id, name)}'
@@ -164,7 +173,10 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         !historicalAccess || !approvals || maxAgeDays == 0 ? [] : [
           { name: 'MAIL_EXCEPTIONS', value: 'true' }
           { name: 'MAIL_EXCEPTION_MAX_DAYS', value: string(exceptionMaxDays) }
-          { name: 'MAIL_EXCEPTION_MAX_RESULTS', value: string(exceptionMaxResults) }
+          { name: 'MAIL_EXCEPTION_MAX_MINUTES', value: string(exceptionMaxMinutes) }
+          { name: 'MAIL_EXCEPTION_MAX_SEARCHES', value: string(exceptionMaxSearches) }
+          { name: 'MAIL_EXCEPTION_MAX_READS', value: string(exceptionMaxReads) }
+          { name: 'MAIL_EXCEPTION_MAX_PREVIEWS', value: string(exceptionMaxPreviews) }
         ],
         dailyOperations > 0 ? [{ name: 'MAIL_DAILY_OPERATIONS', value: string(dailyOperations) }] : [],
         dailyMessages > 0 ? [{ name: 'MAIL_DAILY_MESSAGES', value: string(dailyMessages) }] : [],

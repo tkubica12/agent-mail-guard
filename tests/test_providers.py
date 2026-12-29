@@ -302,7 +302,21 @@ class IMAP(unittest.TestCase):
         self.assertEqual(render(parse_query("blue OR green").keys[0]), 'OR (TEXT "blue") (TEXT "green")')
         self.assertEqual(render(parse_query("larger:5K").keys[0]), "LARGER 5120")
         self.assertTrue(render(parse_query("newer_than:1d").keys[0]).startswith("SINCE "))
-        for text in ["unknown:term", "after:2031/02/29", "OR", "one OR", "subject:hello\nworld", "newer_than:99999y", "x " * 65]:
+        and_q = parse_query('from:acme.cz AND (subject:smlouva OR to:legal@acme.cz) AND filename:pdf -filename:draft')
+        self.assertEqual(list(map(render, and_q.keys)),
+                         ['FROM "acme.cz"', 'OR (SUBJECT "smlouva") (TO "legal@acme.cz")'])
+        self.assertEqual(and_q.filenames, [(False, ("pdf",)), (True, ("draft",))])
+        self.assertEqual(parse_query('filename:(pdf OR docx)').filenames, [(False, ("pdf", "docx"))])
+        self.assertEqual(render(parse_query('-(spam OR promo)').keys[0]), 'NOT (OR (TEXT "spam") (TEXT "promo"))')
+        self.assertEqual(render(parse_query('(from:alice AND to:bob) OR cc:carol').keys[0]),
+                         'OR (FROM "alice" TO "bob") (CC "carol")')
+        self.assertEqual(render(parse_query('cc:carol OR (from:alice AND to:bob)').keys[0]),
+                         'OR (CC "carol") (FROM "alice" TO "bob")')
+        self.assertEqual(render(parse_query('-(from:alice AND to:bob)').keys[0]),
+                         'NOT (FROM "alice" TO "bob")')
+        for text in ["unknown:term", "after:2031/02/29", "OR", "one OR", "AND", "one AND", "a OR AND b",
+                     "subject:hello\nworld", "newer_than:99999y", "x " * 65,
+                     " ".join(["(a | b | c | d)"] * 17)]:
             with self.subTest(text=text), self.assertRaises(UserError):
                 parse_query(text)
 

@@ -180,7 +180,7 @@ class Owner(unittest.TestCase):
                           for e in events], [(200, 200, "pending", 1, False), (200, 200, "pending", 1, True),
                                              (429, None, "limited", 0, None)])
         self.assertEqual([c.args[0] for c in lookups.call_args_list], [item["request_id"]] * 2)
-        for value in (item["request_id"], item["user_code"], REQUEST["subject"], self.path.read_text("ascii")):
+        for value in (item["request_id"], item["user_code"], REQUEST["reason"], self.path.read_text("ascii")):
             self.assertNotIn(value, str(logs.output))
 
     @unittest.skipUnless(find_spec("kit.push"), "Web Push requires Approval Kit v0.2.0")
@@ -204,12 +204,12 @@ class Owner(unittest.TestCase):
         send.assert_called_once()
         _, target, link, _, _ = send.call_args.args
         self.assertEqual(target, subscription)
-        for value in (item["user_code"], item["request_id"], REQUEST["subject"]):
+        for value in (item["user_code"], item["request_id"], REQUEST["reason"]):
             self.assertNotIn(value, link)
         self.form("/logout")
         start = self.browser.post("/open", base_url=ORIGIN, headers={"Origin": ORIGIN}, data={"link": link})
         page = self.page(self.callback(start))
-        for text in (item["user_code"], "one search and read of older mail", REQUEST["subject"],
+        for text in (item["user_code"], "temporary read-only search session in older mail", REQUEST["reason"],
                      REQUEST["start_date"], REQUEST["end_date"], 'name="match"'):
             self.assertIn(text, page.text)
         self.assertNotIn("Order 42", page.text)
@@ -228,10 +228,19 @@ class Owner(unittest.TestCase):
         self.assertFalse(self.provider.calls)
         clock.return_value += item["interval"]
         result = self.call("exception_status", **key)
-        self.assertEqual((result["status"], result["count"], result["emails"][0]["body"]), ("completed", 1, "Order 42"))
-        self.assertNotIn("id", result["emails"][0])
+        self.assertEqual(result["status"], "approved")
+        grant = result["grant"]
+        self.assertEqual((grant["remaining_searches"], grant["remaining_reads"], grant["remaining_previews"]),
+                         (REQUEST["max_searches"], REQUEST["max_reads"], REQUEST["max_previews"]))
         self.assertEqual(self.call("exception_status", **key), {"status": "consumed"})
-        self.assertEqual(len(self.provider.calls), 1)
+        self.assertFalse(self.provider.calls)
+        found = self.call("exception_search", grant_id=grant["grant_id"], query="Pobyt")
+        self.assertEqual((found["count"], found["grant"]["remaining_searches"]), (1, REQUEST["max_searches"] - 1))
+        self.assertNotIn("body", found["emails"][0])
+        read = self.call("exception_read", grant_id=grant["grant_id"], message_id=found["emails"][0]["id"])
+        self.assertEqual((read["body"], read["grant"]["remaining_reads"]), ("Order 42", REQUEST["max_reads"] - 1))
+        self.assertEqual(self.call("revoke_exception", grant_id=grant["grant_id"])["revoked"], 1)
+        self.assertEqual(len(self.provider.calls), 2)
         send.assert_called_once()
 
     @asynccontextmanager
@@ -324,7 +333,7 @@ class Owner(unittest.TestCase):
         timeout, = [e for e in events if e["http_status"] == 503]
         self.assertEqual((timeout["stage"], timeout["outcome"], timeout["kit_http_status"]), ("reevaluate", "timeout", None))
         self.assertEqual((timeout["reevaluate_phase"], timeout["reevaluate_reused"]), ("headers", True))
-        for value in (item["request_id"], item["user_code"], REQUEST["subject"], self.path.read_text("ascii")):
+        for value in (item["request_id"], item["user_code"], REQUEST["reason"], self.path.read_text("ascii")):
             self.assertNotIn(value, str((logs.output, result.content)))
         self.assertEqual(api.trust.store.read(api.key)["evaluation"], snapshot)
         self.assertFalse(self.provider.calls)
@@ -390,36 +399,55 @@ class Owner(unittest.TestCase):
                 self.assertEqual(await call("attachment_status", **key), dict(status="consumed"))
         asyncio.run(asyncio.wait_for(exercise(), timeout=30))
 
-    def test_stdio_http_owner_and_single_retrieval(self):
+    def test_stdio_http_owner_archive_session_lifecycle(self):
         self.start_kit()
-        self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000")
+        self.env.update(MAIL_MAX_RESULTS="7", MAIL_MAX_CHARS="5000", MAIL_ATTACHMENT_PREVIEWS="true")
+        self.provider.messages["old"] = Message(
+            "old", "Smlouva ACME 2023", sender="legal@acme.example", text="Dohoda v příloze.",
+            date="2023-05-06T10:00:00Z", has_attachments=True,
+            attachments=[Attachment("smlouva.csv", "text/csv", CSV)],
+        )
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
 
         async def exercise():
             async with self.stdio() as session:
                 tools = {t.name: t for t in (await session.list_tools()).tools}
-                self.assertEqual(len(tools), 6)
-                for name in ("mail_search", "mail_sync", "mail_prepare_exception"):
+                expected = {
+                    "mail_policy", "mail_search", "mail_sync", "mail_read",
+                    "mail_attachment_preview", "mail_attachment_previews",
+                    "mail_prepare_exception", "mail_exception_status",
+                    "mail_exception_search", "mail_exception_read",
+                    "mail_exception_attachment_preview", "mail_revoke_exception",
+                }
+                self.assertEqual(set(tools), expected)
+                for name in ("mail_search", "mail_sync", "mail_exception_search"):
                     self.assertEqual(tools[name].input_schema["properties"]["max_results"]["maximum"], 7)
                 self.assertIn("60 days", tools["mail_search"].description)
                 self.assertEqual(tools["mail_read"].input_schema["properties"]["max_chars"]["maximum"], 5000)
+                self.assertEqual(tools["mail_exception_read"].input_schema["properties"]["max_chars"]["maximum"], 5000)
                 invalid = await session.call_tool("mail_search", {"query": "before:2023-10-01"})
                 self.assertTrue(invalid.is_error)
                 self.assertIn("Check mail_policy", invalid.content[0].text)
                 self.assertFalse(Path(self.env["MAIL_APPROVAL_TRUST_DB"]).exists())
 
-                async def call(name, args):
-                    result = await session.call_tool(name, args)
+                async def call(name, args=None):
+                    result = await session.call_tool(name, args or {})
                     self.assertFalse(result.is_error, str(result.content))
                     return json.loads(result.content[0].text)
 
-                item = await call("mail_prepare_exception", {**REQUEST, "max_results": 1})
+                initial_policy = await call("mail_policy")
+                self.assertEqual(initial_policy["exceptions"]["active_grants"], [])
+                self.assertEqual(initial_policy["exceptions"]["max_previews"], 10)
+
+                req = {**REQUEST, "max_searches": 3, "max_reads": 2, "max_previews": 1}
+                item = await call("mail_prepare_exception", req)
                 key = dict(request_id=item["request_id"])
                 self.assertEqual(await call("mail_exception_status", key), {"status": "pending"})
                 self.assertFalse(self.provider.calls)
                 self.enroll()
                 page = self.form("/review", code=item["user_code"])
-                for field in ("start_date", "end_date", "subject"):
-                    self.assertIn(REQUEST[field], page.text)
+                for field in ("start_date", "end_date", "reason"):
+                    self.assertIn(req[field], page.text)
                 challenge = options(page)["challenge"]
                 self.assertFalse(self.provider.calls)
                 signed = self.key.response(challenge)
@@ -427,9 +455,37 @@ class Owner(unittest.TestCase):
                 self.assertEqual(self.form("/approve", challenge=challenge, credential=signed).status_code, 403)
                 self.assertFalse(self.provider.calls)
                 with patch("time.time", return_value=time.time() + item["interval"]):
-                    result = await call("mail_exception_status", key)
-                self.assertEqual(result["emails"][0]["body"], "Order 42")
+                    approved = await call("mail_exception_status", key)
+                self.assertEqual(approved["status"], "approved")
+                grant_id = approved["grant"]["grant_id"]
                 self.assertEqual(await call("mail_exception_status", key), {"status": "consumed"})
-                self.assertEqual(len(self.provider.calls), 1)
+
+                active_policy = await call("mail_policy")
+                self.assertEqual([g["grant_id"] for g in active_policy["exceptions"]["active_grants"]], [grant_id])
+
+                search1 = await call("mail_exception_search", {"grant_id": grant_id, "query": "from:acme.example has:attachment"})
+                self.assertEqual((search1["count"], search1["grant"]["remaining_searches"]), (1, 2))
+                self.assertNotIn("body", search1["emails"][0])
+                search2 = await call("mail_exception_search", {"grant_id": grant_id, "query": "filename:smlouva.csv"})
+                self.assertEqual((search2["count"], search2["grant"]["remaining_searches"]), (1, 1))
+
+                read = await call("mail_exception_read", {"grant_id": grant_id, "message_id": search1["emails"][0]["id"]})
+                self.assertEqual((read["body"], read["grant"]["remaining_reads"]), ("Dohoda v příloze.", 1))
+                att_id = read["attachments"][0]["attachment_id"]
+                self.assertNotIn("content_base64", str(read))
+
+                preview = await call("mail_exception_attachment_preview", {
+                    "grant_id": grant_id, "message_id": "old", "attachment_id": att_id,
+                })
+                self.assertEqual((preview["status"], preview["grant"]["remaining_previews"]), ("ok", 0))
+                self.assertIn("Čaj", str(preview))
+                self.assertNotIn("content_base64", str(preview))
+
+                revoked = await call("mail_revoke_exception", {"grant_id": grant_id})
+                self.assertEqual((revoked["status"], revoked["revoked"]), ("revoked", 1))
+                after_policy = await call("mail_policy")
+                self.assertEqual(after_policy["exceptions"]["active_grants"], [])
+                denied_after = await session.call_tool("mail_exception_search", {"grant_id": grant_id, "query": "ACME"})
+                self.assertTrue(denied_after.is_error)
 
         asyncio.run(asyncio.wait_for(exercise(), timeout=30))
