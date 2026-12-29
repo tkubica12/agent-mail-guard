@@ -155,8 +155,17 @@ needed, and setup does not enable either kind of exception.
 ## Connect a mailbox
 
 Run a [local IMAP container](REFERENCE.md#local-imap) for providers such
-as Seznam. On [Azure Functions](REFERENCE.md#azure-functions), use IMAP
-with credentials in Key Vault or Gmail via Azure Connector Gateway.
+as Seznam, or pull a prebuilt image from GHCR:
+
+```sh
+docker pull ghcr.io/tkubica12/agent-mail-guard:latest
+```
+
+On [Azure Functions](REFERENCE.md#azure-functions), use IMAP with
+credentials in Key Vault or Gmail via Azure Connector Gateway. Prebuilt
+Linux x86_64 Flex Consumption packages (`guard.zip`, `guard-native.zip`)
+and their `SHA256SUMS.txt` checksums are published on
+[GitHub Releases](https://github.com/tkubica12/agent-mail-guard/releases).
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**
 An agent with a signed-in webmail browser or the ability to change the guard

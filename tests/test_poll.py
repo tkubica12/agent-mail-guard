@@ -83,9 +83,18 @@ class Polling(unittest.TestCase):
         self.token = Path(self.env["MAIL_APPROVAL_API_TOKEN_FILE"])
 
     def serve(self, *actions, context=None):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
-        if context:
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+        class Server(ThreadingHTTPServer):
+            def get_request(self):
+                conn, addr = super().get_request()
+                if not context:
+                    return conn, addr
+                try:
+                    return context.wrap_socket(conn, server_side=True), addr
+                except BaseException:
+                    conn.close()
+                    raise
+
+        server = Server(("127.0.0.1", 0), Peer)
         server.seen, server.posts, server.actions = [], [], iter(actions)
         server.closed, server.stop = threading.Event(), threading.Event()
         thread = threading.Thread(target=server.serve_forever, args=(0.05,))
