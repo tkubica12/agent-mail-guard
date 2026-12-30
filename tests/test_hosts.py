@@ -11,12 +11,10 @@ from pathlib import Path
 from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
 
-import azure.functions as func
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from waitress import create_server
 
-import function_app
 import local_server
 import mail_reader
 from guard.approval import local_token
@@ -75,35 +73,6 @@ class Hosts(unittest.TestCase):
         self.assertEqual((status, files["attachments"], files["skipped"]), (200, [], []))
         self.assertNotIn("private", str([page, msg, files]))
 
-    def test_easy_auth(self):
-        def request(caller="chosen", provider="aad", body=b"{}"):
-            return func.HttpRequest(method="POST", url="https://example.org/api/search", body=body,
-                                    headers={"x-ms-client-principal-id": caller, "x-ms-client-principal-idp": provider})
-
-        with patch.dict("os.environ", {}, clear=True) as env:
-            self.assertEqual(function_app.search(request()).status_code, 403)
-            env["ALLOWED_CALLER_OBJECT_IDS"] = "one,CHOSEN"
-            self.assertEqual(function_app.search(request()).status_code, 403)
-            env["WEBSITE_HOSTNAME"] = "example.org"
-            self.assertEqual(function_app.search(request("other")).status_code, 403)
-            self.assertEqual(function_app.search(request(provider="other")).status_code, 403)
-            self.configure.assert_not_called()
-            for name in ROUTES:
-                route = getattr(function_app, name)
-                self.assertEqual(route(request("other")).status_code, 403)
-                self.assertEqual(route(request(provider="google")).status_code, 403)
-            for route, body in [(function_app.policy, b"{}"), (function_app.search, b"{}"), (function_app.sync, b"{}"), (function_app.read, b'{"message_id":"abc"}'),
-                                (function_app.attachments, b'{"message_id":"abc"}')]:
-                response = route(request(body=body))
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.headers["Cache-Control"], "no-store")
-                self.assertNotIn(b"private", response.get_body())
-            self.configure.return_value = Guard(Provider(), Policy(attachments=True))
-            selection = dict(message_id="abc", attachment_ids=["1"*64])
-            response = function_app.attachment_previews(request(body=json.dumps(selection).encode()))
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
-            self.assertEqual(json.loads(response.get_body())["results"], [dict(attachment_id="1"*64, status="not_found")])
 
     def test_local_ignores_identity_headers(self):
         self.assertRaises(ValueError, local_server.application, b"short")
@@ -120,45 +89,7 @@ class Hosts(unittest.TestCase):
         self.assertEqual(status, [401, 401, 200, 405, 404])
         self.configure.assert_called_once()
 
-    def test_functions_expose_only_the_local_mail_routes_and_separate_enrollment_as_post(self):
-        mail = {"policy", "search", "sync", "read", "attachments", "attachment_preview", "attachment_previews",
-                "prepare_attachment", "attachment_status", "prepare_exception", "exception_status",
-                "exception_search", "exception_read", "exception_attachment_preview", "revoke_exception"}
-        self.assertEqual(set(ROUTES), mail)
-        triggers = [binding for function in function_app.app.get_functions()
-                    for binding in json.loads(function.get_function_json())["bindings"]
-                    if binding["type"] == "httpTrigger"]
-        self.assertCountEqual([t["route"] for t in triggers], mail | {"owner_enrollment"})
-        for trigger in triggers:
-            self.assertEqual(trigger["methods"], ["POST"])
 
-    def test_site_and_agent_are_disjoint_on_every_route(self):
-        correlation = secrets.token_hex(16)
-
-        def request(caller, provider="aad"):
-            return func.HttpRequest(method="POST", url="https://guard.example.org/", body=b"{}",
-                                    headers={"x-ms-client-principal-id": caller, "x-ms-client-principal-idp": provider,
-                                             "x-approval-diagnostic-id": correlation})
-
-        with patch.dict(os.environ, dict(WEBSITE_HOSTNAME="guard.example.org", ALLOWED_CALLER_OBJECT_IDS="agent",
-                                         MAIL_APPROVAL_SITE_OBJECT_ID="SITE"), clear=True), \
-                self.assertLogs("guard.approval", level="WARNING") as logs:
-            for route in ROUTES:
-                with self.subTest(route=route):
-                    self.assertEqual(getattr(function_app, route)(request("site")).status_code, 403)
-            for caller in ("", "agent", "someone"):
-                self.assertEqual(function_app.owner_enrollment(request(caller)).status_code, 403)
-            self.assertEqual(function_app.owner_enrollment(request("site", "google")).status_code, 403)
-            self.assertEqual(function_app.owner_enrollment(request("site")).status_code, 400)
-            os.environ["ALLOWED_CALLER_OBJECT_IDS"] = "agent,site"
-            self.assertEqual(function_app.owner_enrollment(request("site")).status_code, 403)
-            self.assertEqual(function_app.policy(request("site")).status_code, 403)
-            self.assertEqual(function_app.policy(request("agent")).status_code, 200)
-        only_authorized, = logs.records
-        event = json.loads(only_authorized.getMessage())
-        self.assertEqual((event["diagnostic_id"], event["http_status"], event["outcome"]), (correlation, 400, "invalid"))
-        self.assertEqual(dispatch("owner_enrollment", b"{}", caller="agent")[0], 404)
-        self.configure.assert_not_called()
 
     def test_local_guard_provisions_a_distinct_enrollment_only_token(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \

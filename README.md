@@ -66,9 +66,7 @@ merged ranges. A ZIP lists its entries first; the agent can then preview one
 supported document at a time. No images, nested archives or bulk downloads.
 The unified GHCR container bundles a [contained subprocess reader](REFERENCE.md#converter-host)
 isolated with resource limits, clean environment and a seccomp allowlist
-without requiring `unshare`. On Linux Functions Flex Consumption, an
-[optional native build](REFERENCE.md#native-functions-reader) can run the
-isolated reader in the same Function App. Both fail closed with no fallback.
+without requiring `unshare`. Conversion fails closed with no fallback.
 
 The guard checks and masks the extracted content before shortening it.
 For an eligible **unredacted original**, the owner must separately approve
@@ -170,12 +168,7 @@ Run the same image for:
   (`MAIL_GUARD_MODE=azure`, scale-to-zero, in-app Entra ID v2 JWT verification,
   user-assigned managed identity, private Blob Storage and optional Key Vault
   behind an Enforced Network Security Perimeter without a VNet, Gmail
-  Connector Gateway or IMAP; see [deploy/aca-express.bicep](deploy/aca-express.bicep)).
-
-On [Azure Functions](REFERENCE.md#azure-functions), prebuilt Linux x86_64 Flex
-Consumption packages (`guard.zip`, `guard-native.zip`) and their
-`SHA256SUMS.txt` checksums are published on
-[GitHub Releases](https://github.com/tkubica12/agent-mail-guard/releases).
+  Connector Gateway or IMAP; see [deploy/main.bicep](deploy/main.bicep)).
 
 **Keep direct mailbox access and guard settings out of the agent's reach.**
 An agent with a signed-in webmail browser or the ability to change the guard

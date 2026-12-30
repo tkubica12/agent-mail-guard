@@ -28,14 +28,14 @@ import local_server
 from approval_kit import SlowDown
 from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import encode, fetch
-from authenticator import GOOGLE, TestKey, sha
+from tests.authenticator import GOOGLE, TestKey, sha
 from guard import poll
 from guard.approval import client
 from guard.model import Attachment, Message
 from guard.quota import configured_quota
 from guard.service import Guard, Policy
-from test_documents import CSV, parsed
-from test_exceptions import ORIGIN, REQUEST, fixture, google, post, registry, settings
+from tests.test_documents import CSV, parsed
+from tests.test_exceptions import ORIGIN, REQUEST, fixture, google, post, registry, settings
 
 
 def options(response):

@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 from guard.gmail import GmailBackend
 from guard.model import Attachment, NotFound, UserError
 from guard.service import Guard, Policy
-from test_documents import CSV, parsed, pdf, sample_guard, word, workbook, zipped
-from test_exceptions import post
-from test_policy import PAN, RC
+from tests.test_documents import CSV, parsed, pdf, sample_guard, word, workbook, zipped
+from tests.test_exceptions import post
+from tests.test_policy import PAN, RC
 
 
 def inventory(guard):

@@ -13,7 +13,7 @@ from guard.http import dispatch
 from guard.model import Attachment, Message
 from guard.quota import BlobStore, Exceeded, Quota, SQLiteStore
 from guard.service import Guard, Policy
-from test_policy import Fake
+from tests.test_policy import Fake
 
 
 class Blob:

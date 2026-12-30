@@ -278,11 +278,9 @@ class UnifiedServerTests(unittest.TestCase):
     def test_resolve_mode_defaults_and_validation(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(local_server.resolve_mode(), "local")
-        with patch.dict(os.environ, {"WEBSITE_HOSTNAME": "guard.azurewebsites.net"}, clear=True):
-            self.assertEqual(local_server.resolve_mode(), "azure")
         with patch.dict(os.environ, {"MAIL_GUARD_MODE": "azure"}, clear=True):
             self.assertEqual(local_server.resolve_mode(), "azure")
-        with patch.dict(os.environ, {"MAIL_GUARD_MODE": "local", "WEBSITE_HOSTNAME": "guard.azurewebsites.net"}, clear=True):
+        with patch.dict(os.environ, {"MAIL_GUARD_MODE": "local"}, clear=True):
             self.assertEqual(local_server.resolve_mode(), "local")
         with patch.dict(os.environ, {"MAIL_GUARD_MODE": "invalid"}, clear=True):
             self.assertRaises(ValueError, local_server.resolve_mode)
@@ -436,16 +434,6 @@ class ManagedIdentityAndImapSecretsTests(unittest.TestCase):
                 pass
             self.assertEqual(lookup.call_args_list[0].args, ("https://example.vault.azure.net/", "custom-user"))
             self.assertEqual(lookup.call_args_list[1].args, ("https://example.vault.azure.net/", "custom-pass"))
-
-        # Conflicting IMAP_VAULT_URL and KEY_VAULT_URI fails closed.
-        with patch.dict(os.environ, {
-            "IMAP_HOST": "imap.seznam.cz",
-            "IMAP_VAULT_URL": "https://one.vault.azure.net",
-            "KEY_VAULT_URI": "https://two.vault.azure.net",
-        }, clear=True):
-            with self.assertRaises(ValueError):
-                with ImapBackend()._connect():
-                    pass
 
         # IMAP_USER_FILE / IMAP_PASSWORD_FILE work directly without needing pre-loading.
         with tempfile.TemporaryDirectory() as tmp:

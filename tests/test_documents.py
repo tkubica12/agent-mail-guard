@@ -20,16 +20,16 @@ from unittest.mock import Mock, patch
 
 from waitress import create_server
 
-from converter import extract, serve, subprocess_reader
-from guard import documents, native_reader
+from converter import extract, subprocess_reader
+from guard import documents
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.imap import ImapBackend, _encode_id
 from guard.model import Attachment, Message, NotFound
 from guard.service import Guard, Policy
-from test_exceptions import REQUEST, Kit, google, post, settings
-from test_policy import Fake, PAN, RC
-from test_providers import Mailbox
+from tests.test_exceptions import REQUEST, Kit, google, post, settings
+from tests.test_policy import Fake, PAN, RC
+from tests.test_providers import Mailbox
 
 
 def zipped(entries):
@@ -487,78 +487,9 @@ class Documents(unittest.TestCase):
                 self.assertNotIn("content_base64", str(g.attachments(key, True)))
 
 
-class Broker(unittest.TestCase):
-    def test_native_reader_needs_both_opt_ins_and_never_falls_back(self):
-        with patch.dict(os.environ, {"WEBSITE_HOSTNAME": "example.org"}, clear=True) as env, \
-                patch.object(native_reader, "isolated") as launch, patch.object(serve, "isolated") as local, \
-                patch.object(documents, "open_request") as send, patch.object(documents, "managed_identity_token") as token:
-            env["MAIL_CONVERTER_NATIVE"] = "true"
-            self.assertFalse(post("policy")[1]["attachment_previews"])
-            env["MAIL_ATTACHMENT_PREVIEWS"] = "true"
-            self.assertEqual(post("policy")[0], 503)
-            self.assertRaises(ValueError, documents.convert, CSV, "csv", -1)
-            with patch.object(documents, "NATIVE_READER_SHA256", "1"*64):
-                for option in ("NATIVE", "PACKAGES", "URL", "TOKEN_FILE", "RESOURCE"):
-                    with self.subTest(option=option), patch.dict(env, {"MAIL_CONVERTER_"+option: "invalid"}):
-                        self.assertEqual(post("policy")[0], 503)
-                        self.assertRaises(ValueError, documents.convert, CSV, "csv", -1)
-                env.pop("MAIL_CONVERTER_NATIVE")
-                self.assertRaises(KeyError, documents.convert, CSV, "csv", -1)
-                env["MAIL_CONVERTER_NATIVE"] = "true"
-                guard = sample_guard(("bill.csv", CSV))
-                key = guard.read("test")["attachments"][0]["attachment_id"]
-                launch.assert_not_called()
-                launch.return_value = {**parsed(CSV, "csv", -1), "content_base64": "private"}
-                result = guard.attachment_preview("test", key)
-                launch.assert_called_once_with(CSV, "csv", -1, "1"*64)
-                self.assertIn("Čaj", str(result))
-                self.assertNotIn("private", str(result))
-                launch.side_effect = RuntimeError("private")
-                with self.assertLogs(level="ERROR") as logs:
-                    row, = guard.attachment_previews("test", [key])["results"]
-                self.assertEqual(row, dict(attachment_id=key, status="unavailable"))
-                self.assertNotIn("private", str(logs.output))
-            local.assert_not_called()
-            token.assert_not_called()
-            send.assert_not_called()
-
-    @unittest.skipUnless(os.getenv("MAIL_TEST_NATIVE_ZIP"), "requires a trusted native Linux guard package")
-    def test_packaged_reader_matches_reference_and_checks_integrity_before_launch(self):
-        bundle = zipped({"a.pdf": pdf("Tea 42"), "other.csv": CSV})
-        cases = [(kind, member, base64.b64encode(data).decode(), parsed(data, kind, member))
-                 for kind, member, data in (("pdf", -1, pdf("Tea 42")), ("docx", -1, word()),
-                                            ("xlsx", -1, workbook()), ("csv", -1, CSV), ("zip", -1, bundle),
-                                            ("zip", 0, bundle), ("zip", 1, bundle), ("zip", -1, zipped({"../bad": CSV})))]
-        with tempfile.TemporaryDirectory() as root, zipfile.ZipFile(os.environ["MAIL_TEST_NATIVE_ZIP"]) as package:
-            package.extractall(root)
-            subprocess.run([sys.executable, "-IBS", "-c", """
-import base64, json, sys
-from pathlib import Path
-from unittest.mock import patch
-sys.path[:0] = [".", ".python_packages/lib/site-packages"]
-from guard.documents import convert
-for kind, member, encoded, expected in json.load(sys.stdin):
-    assert convert(base64.b64decode(encoded), kind, member) == expected, (kind, member)
-assert not {"extract", "converter.extract", "pdfplumber", "pdfminer", "defusedxml"}.intersection(sys.modules)
-with patch("subprocess.Popen", side_effect=AssertionError("Unexpected launch")):
-    for name in ("allow.bpf", "extract.py", "packages/defusedxml/__init__.py"):
-        path = Path("converter") / name
-        original = path.read_bytes()
-        path.write_bytes(original + b"x")
-        try:
-            convert(b"item,cost", "csv", -1)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError(name)
-        path.write_bytes(original)
-"""], cwd=root, env={"LC_ALL": "C.UTF-8", "MAIL_CONVERTER_NATIVE": "true", "WEBSITE_HOSTNAME": "example.org"},
-                           input=json.dumps(cases).encode(), timeout=120, check=True)
-
+class ContainedReader(unittest.TestCase):
     def test_contained_converter_mode_dispatch_and_validation(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True), \
-                patch("guard.documents.open_request") as send, \
-                patch.object(serve, "isolated") as unshare_launch, \
                 patch.object(subprocess_reader, "isolated") as contained_launch:
             packages = Path(temp).resolve()
             for module in ("defusedxml", "pdfplumber"):
@@ -573,8 +504,6 @@ with patch("subprocess.Popen", side_effect=AssertionError("Unexpected launch")):
                 key = guard.read("test")["attachments"][0]["attachment_id"]
                 self.assertIn("Čaj", str(guard.attachment_preview("test", key)))
                 contained_launch.assert_called_once_with(CSV, "csv", -1, packages)
-            unshare_launch.assert_not_called()
-            send.assert_not_called()
 
             # Invalid mode or mode without packages fails closed.
             os.environ["MAIL_CONVERTER_MODE"] = "bogus"
@@ -584,81 +513,22 @@ with patch("subprocess.Popen", side_effect=AssertionError("Unexpected launch")):
             os.environ["MAIL_CONVERTER_MODE"] = "contained"
             del os.environ["MAIL_CONVERTER_PACKAGES"]
             self.assertRaises(ValueError, documents.converter_mode)
+            self.assertRaises(ValueError, documents.convert, CSV, "csv", -1)
 
-    def test_direct_reader_never_switches_to_http_or_parses_on_failure(self):
+    def test_converter_failure_does_not_release_content(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True), \
-                patch("guard.documents.open_request") as send, patch.object(serve, "isolated") as launch:
+                patch.object(subprocess_reader, "isolated", side_effect=RuntimeError("private")):
             packages = Path(temp).resolve()
             for module in ("defusedxml", "pdfplumber"):
-                (packages/module).mkdir()
-                (packages/module/"__init__.py").touch()
+                (packages / module).mkdir()
+                (packages / module / "__init__.py").touch()
             os.environ["MAIL_CONVERTER_PACKAGES"] = str(packages)
             guard = sample_guard(("bill.csv", CSV))
             key = guard.read("test")["attachments"][0]["attachment_id"]
-            launch.assert_not_called()
-            launch.return_value = extract.response(CSV, "csv")
-            self.assertIn("Čaj", str(guard.attachment_preview("test", key)))
-            launch.assert_called_once_with(CSV, "csv", -1, packages)
-            launch.side_effect = RuntimeError("private")
             with self.assertLogs(level="ERROR") as logs:
-                response = guard.attachment_previews("test", [key])
-            self.assertEqual(response["results"], [dict(attachment_id=key, status="unavailable")])
+                row, = guard.attachment_previews("test", [key])["results"]
+            self.assertEqual(row, dict(attachment_id=key, status="unavailable"))
             self.assertNotIn("private", str(logs.output))
-            for config in (dict(MAIL_CONVERTER_URL="https://example.org/convert"), dict(WEBSITE_HOSTNAME="example.org"),
-                           dict(MAIL_TOKEN_FILE=str(packages/"token")), dict(MAIL_CONVERTER_PACKAGES=".")):
-                with patch.dict(os.environ, config):
-                    self.assertRaises(ValueError, guard.attachment_preview, "test", key)
-            self.assertEqual(launch.call_count, 2)
-            send.assert_not_called()
-
-    @unittest.skipUnless(os.getenv("MAIL_TEST_READER_PACKAGES"), "requires a dedicated Linux reader install")
-    def test_unprivileged_linux_reader(self):
-        packages = os.environ["MAIL_TEST_READER_PACKAGES"]
-        with patch.dict(os.environ, {"MAIL_CONVERTER_PACKAGES": packages}, clear=True), \
-                patch("guard.documents.open_request", side_effect=AssertionError("Unexpected network call")):
-            g = sample_guard(("a.pdf", pdf("Tea 42")), ("b.docx", word()), ("c.xlsx", workbook()), ("d.csv", CSV),
-                             ("e.zip", zipped({"tea.csv": CSV, "other.pdf": pdf("Paper 70")})))
-            keys = [f["attachment_id"] for f in g.read("test")["attachments"]]
-            page, doc, sheet, table, archive = g.attachment_previews("test", keys)["results"]
-            self.assertIn("Tea 42", page["markdown"])
-            self.assertIn("Česká faktura", doc["markdown"])
-            self.assertEqual(sheet["sheets"][0]["name"], "Platby")
-            self.assertIn("Čaj", str(table["sheets"]))
-            self.assertNotIn("Paper 70", str(archive))
-            result = g.attachment_preview("test", keys[-1], archive["members"][1]["member_id"])
-            self.assertIn("Paper 70", result["markdown"])
-            self.assertNotIn("tea.csv", str(result))
-
-    def test_loopback_auth_and_processing_failure(self):
-        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
-            token = os.urandom(24).hex()
-            path = Path(temp)/"auth"
-            path.write_text(token)
-            app = serve.application(token.encode(), Path(temp))
-            server = create_server(app, host="127.0.0.1", port=0)
-            thread = threading.Thread(target=server.run, daemon=True)
-            thread.start()
-            try:
-                os.environ.update(MAIL_CONVERTER_URL=f"http://127.0.0.1:{server.effective_port}/convert",
-                                  MAIL_CONVERTER_TOKEN_FILE=str(path))
-                g = sample_guard(("data.csv", CSV))
-                key = g.read("test")["attachments"][0]["attachment_id"]
-                body = json.dumps(dict(message_id="test", attachment_id=key)).encode()
-                with patch("guard.http.configured", return_value=g), patch("converter.serve.isolated") as call:
-                    call.side_effect = lambda data, kind, member, packages: extract.response(data, kind, member)
-                    self.assertIn("Čaj", str(dispatch("attachment_preview", body)[1]))
-                    call.side_effect = RuntimeError("private")
-                    with self.assertLogs(level="ERROR") as logs:
-                        self.assertEqual(dispatch("attachment_preview", body)[0], 502)
-                        path.write_text("a"*40)
-                        self.assertEqual(dispatch("attachment_preview", body)[0], 502)
-                    self.assertEqual(call.call_count, 2)
-                    self.assertNotIn("private", str(logs.output))
-            finally:
-                server.task_dispatcher.shutdown()
-                server.close()
-                thread.join(5)
-
 
 class Original(unittest.TestCase):
     def setUp(self):
@@ -687,6 +557,21 @@ class Original(unittest.TestCase):
         scope = self.kit.decide(request["user_code"])
         self.assertEqual(scope["size"], len(CSV))
         return dict(request_id=request["request_id"])
+
+    def test_approval_binds_converter_configuration(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), patch.dict(self.env):
+                self.env.update(MAIL_CONVERTER_PACKAGES="/reader", MAIL_CONVERTER_MODE="contained")
+                key = self.approve()
+                if changed:
+                    self.env["MAIL_CONVERTER_PACKAGES"] = "/other-reader"
+                status, result = post("attachment_status", **key)
+                if changed:
+                    self.assertEqual(status, 404)
+                    self.assertNotIn("content_base64", str(result))
+                else:
+                    self.assertEqual(base64.b64decode(result["attachment"]["content_base64"]), CSV)
+                self.assertEqual(post("attachment_status", **key)[1]["status"], "consumed")
 
     def test_just_once_including_concurrent_replicas(self):
         key = self.approve()
@@ -741,23 +626,6 @@ class Original(unittest.TestCase):
         self.assertEqual(post("attachment_status", **key)[0], 404)
         self.assertEqual(post("attachment_status", request_id=approved["grant"]["grant_id"])[0], 404)
 
-    def test_native_approval_binds_mode_and_reader_build(self):
-        self.env["MAIL_CONVERTER_NATIVE"] = "true"
-        for change in ("build", "mode", "none"):
-            with self.subTest(change=change), patch.object(documents, "NATIVE_READER_SHA256", "1"*64), \
-                    patch.dict(self.env):
-                key = self.approve()
-                if change == "build":
-                    documents.NATIVE_READER_SHA256 = "2"*64
-                elif change == "mode":
-                    self.env.update(MAIL_CONVERTER_NATIVE="false", MAIL_CONVERTER_URL="https://example.org/convert")
-                status, result = post("attachment_status", **key)
-                if change == "none":
-                    self.assertEqual(base64.b64decode(result["attachment"]["content_base64"]), CSV)
-                else:
-                    self.assertEqual(status, 404)
-                    self.assertNotIn("content_base64", str(result))
-                self.assertEqual(post("attachment_status", **key)[1]["status"], "consumed")
 
     def test_changed_bytes_scope_detector_and_expiry_never_release(self):
         for case in ("bytes", "sender", "policy", "attack", "outage", "expired", "converter", "mode", "quota"):

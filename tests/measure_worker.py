@@ -5,7 +5,7 @@ import os
 from guard.detector import LocalShield
 from guard.model import Message
 from guard.service import Guard
-from test_policy import Fake
+from tests.test_policy import Fake
 
 
 CASES = {

@@ -15,9 +15,7 @@ from guard.http import MAX_REQUEST, ROUTES, dispatch
 
 
 def resolve_mode() -> str:
-    mode = os.getenv("MAIL_GUARD_MODE")
-    if mode is None:
-        return "azure" if os.getenv("WEBSITE_HOSTNAME") else "local"
+    mode = os.getenv("MAIL_GUARD_MODE", "local")
     normalized = mode.strip().lower()
     if normalized not in ("azure", "local"):
         raise ValueError("MAIL_GUARD_MODE must be 'azure' or 'local'")

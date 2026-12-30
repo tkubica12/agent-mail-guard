@@ -119,7 +119,7 @@ combines guard approval storage calls. Blob times include storage identity
 lookup. `poll_ms` and `reevaluate_ms` include Kit token lookup (`identity_ms`
 is its combined time, including cache hits). Do not sum overlapping times.
 
-Check stderr or `FunctionAppLogs` with `Function.<route>.User` at `Warning`.
+Check the container logs for approval events.
 Compare timings in the same window with the Kit's
 [`approval.poll`](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#diagnosing-task-polling)
 and [`approval.evaluate`](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#diagnosing-re-evaluation-and-app-launch)
@@ -234,8 +234,5 @@ show `confirmed` (200) in the guard and `timeout` (0) in the Kit: the key
 was saved but the Kit did not get a response in time. Sign in again with
 the same account. `login_sync` / `existing` confirms the saved key.
 
-Locally check stderr. On Azure keep `Function.owner_enrollment.User` at
-`Warning` (the [host default](../host.json)). If diagnostic settings route
-[FunctionAppLogs](https://learn.microsoft.com/azure/azure-functions/monitor-functions#analyze-monitoring-data)
-to Log Analytics, filter `Message` for `approval.enrollment`. Do not enable
-request, URL, body or dependency tracing. Keep logs away from the agent.
+Check stderr locally or container logs on Azure for `approval.enrollment`.
+Do not enable request, URL, body or dependency tracing. Keep logs away from the agent.

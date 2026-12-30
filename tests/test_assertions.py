@@ -9,11 +9,11 @@ from copy import deepcopy
 from unittest.mock import patch
 
 from approval_kit.proof import challenge_for, encode
-from authenticator import OWNER, TestKey
+from tests.authenticator import OWNER, TestKey
 from guard.approval import client
 from guard.service import Guard, Policy
-from test_exceptions import Kit, ORIGIN, REQUEST, fixture, google, post, settings
-from test_quota import Blob
+from tests.test_exceptions import Kit, ORIGIN, REQUEST, fixture, google, post, settings
+from tests.test_quota import Blob
 
 
 class Assertions(unittest.TestCase):

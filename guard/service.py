@@ -76,7 +76,6 @@ class Policy:
     @classmethod
     def from_env(cls):
         if os.getenv("MAIL_ATTACHMENT_PREVIEWS") == "true" or os.getenv("MAIL_ATTACHMENT_ORIGINALS") == "true":
-            documents.native_version()
             documents.converter_mode()
 
         def allowed(key):

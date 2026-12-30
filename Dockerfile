@@ -15,7 +15,7 @@ COPY deploy/requirements-filter.txt deploy/
 RUN python -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: --require-hashes \
     -r deploy/requirements-filter.txt
 COPY deploy/compile_policy.py deploy/
-COPY guard/__init__.py guard/native_reader.py guard/
+COPY converter/__init__.py converter/subprocess_reader.py converter/
 RUN python -m deploy.compile_policy && chmod 0644 /app/dist/allow.bpf
 
 FROM python:3.12-slim AS reader-deps
@@ -43,14 +43,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MAIL_CONVERTER_PACKAGES=/opt/reader-packages \
     MAIL_CONVERTER_MODE=contained
 WORKDIR /app
-COPY requirements-local.txt requirements-horizon.txt ./
+COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --no-compile --disable-pip-version-check --only-binary=:all: \
-    -r requirements-local.txt -r requirements-horizon.txt
+    -r requirements.txt
 COPY --from=sdk /app/approval_kit/ approval_kit/
 COPY --from=reader-deps /opt/reader-packages/ /opt/reader-packages/
 COPY --from=policy /app/dist/allow.bpf converter/allow.bpf
 COPY guard/ guard/
-COPY converter/__init__.py converter/extract.py converter/subprocess_reader.py converter/serve.py converter/isolate.sh converter/
+COPY converter/__init__.py converter/extract.py converter/subprocess_reader.py converter/
 COPY local_server.py LICENSE ./
 USER 10001:10001
 EXPOSE 8080

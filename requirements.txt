@@ -1,4 +1,7 @@
-azure-functions==1.26.0
+waitress==3.0.2
 webauthn==3.0.1
 cryptography==51.0.1
 pyjwt[crypto]==2.15.1
+onnxruntime==1.32.0
+tokenizers==0.23.3
+numpy==2.5.5

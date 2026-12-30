@@ -6,7 +6,7 @@ from guard.imap import _parse
 from guard.model import Message
 from guard.service import Guard, Policy
 from guard.text import html_text
-from test_policy import Fake, PAN
+from tests.test_policy import Fake, PAN
 
 
 FIDELITY = [

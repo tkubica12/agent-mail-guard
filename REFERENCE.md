@@ -1,7 +1,7 @@
 # Agent Mail Guard reference
 
 [Overview and demo](README.md) · [Policy](#policy) · [Attachments](#attachments) · [Local IMAP](#local-imap) ·
-[Azure Container Apps Express](#azure-container-apps-express) · [Azure Functions](#azure-functions) · [HTTP API](#http-api) · [MCP](#mcp) ·
+[Azure Container Apps Express](#azure-container-apps-express) · [HTTP API](#http-api) · [MCP](#mcp) ·
 [Sync](#sync) · [Quotas](#quotas) · [Horizon](#horizon) ·
 [Historical access](#historical-access) · [Development](#development)
 
@@ -13,11 +13,11 @@ HTTP tracing and IMAP debugging, including at proxies.
 
 ## Build inputs
 
-The Functions ZIP and Docker images include the Agent Approval Kit consumer
+The container image includes the Agent Approval Kit consumer
 SDK, not its web service. For builds, source installs and tests, set `KIT_DIR`
 to a trusted, full Git checkout of [Agent Approval Kit v0.2.4](https://github.com/tkubica12/agent-approval-kit/releases/tag/v0.2.4).
 The history must include the [pinned SDK commit](https://github.com/tkubica12/agent-approval-kit/commit/0c517bdfe45f76128465412d964757ea13414c24).
-A source ZIP alone lacks the Git objects. From the guard root:
+From the guard root:
 
 ```sh
 python deploy/kit.py "$KIT_DIR"
@@ -25,7 +25,7 @@ python deploy/kit.py "$KIT_DIR"
 
 [deploy/kit.py](deploy/kit.py) reads the pinned commit's Python files and MIT
 license from Git objects, without running an installer. It creates an ignored
-`approval_kit/` directory. Both builds check the pinned SHA-256 values.
+`approval_kit/` directory. The image build checks the pinned SHA-256 values.
 The simulator and MCP client do not require this step.
 
 ## Policy
@@ -44,7 +44,6 @@ Lists use semicolons. Omit unused allowlists; empty entries are invalid.
 | `MAIL_MAX_RESULTS`, `MAIL_MAX_CHARS`, `MAIL_MAX_MB` | Positive integer caps for page size, body characters and decoded attachment MiB. Defaults and maxima: 100, 200000, 25. |
 | `MAIL_ATTACHMENT_PREVIEWS` | Allow individual sanitized previews and [batches of up to five](#selective-previews) from one message. Off by default. |
 | `MAIL_ATTACHMENT_ORIGINALS` | Permit requests for a single unredacted original with separate owner approval. Off by default. Both features require `read` and an [isolated converter](#converter-host). |
-| `MAIL_CONVERTER_NATIVE` | `true` selects the [native Functions reader](#native-functions-reader) in a specially built ZIP. Unset or `false` by default. Does not enable either file feature. |
 | `MAIL_STRIP_QUOTES`, `MAIL_STRIP_SIGNATURE` | Remove recognized reply history or signatures. Both off by default. |
 | `MAIL_ORIGINAL_LINKS` | Off by default. Adds `original_url` for eligible Gmail IDs using a fixed mail.google.com origin. No IMAP equivalent. |
 
@@ -128,10 +127,9 @@ each selected file. `available` means eligible for inspection; `unsupported`,
 is always false: there is no bulk download. Leave both file switches off until
 the converter and, for originals, the owner site are ready. File IDs depend on
 the provider and the enabled file features; always take them from a fresh
-`read`. Consent to an original binds the converter mode and, for the native
-reader, the exact launcher, reader, filter and dependency fingerprint. Keep
-one build across replicas and let pending file approvals finish or expire
-before changing either.
+`read`. Consent to an original binds the converter mode and dependency directory. Keep
+one image build across replicas and let pending file approvals finish or expire
+before changing it.
 
 #### Selective previews
 
@@ -304,131 +302,12 @@ FSIZE, `0` core, `32` NOFILE), `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`,
 preloaded parsers, closed descriptors `>= 2` and the SHA-256-verified
 `allow.bpf` seccomp filter blocking sockets, file access, `execve` and `fork`.
 Untrusted bytes are sent only after the child verifies denials and writes
-`READY`. `MAIL_CONVERTER_PACKAGES` remains prohibited on Azure Functions.
-
-#### Native Functions reader
-
-This option runs in the same Linux Flex Consumption app, without a second
-service, queue, gateway credential or new role. It shares the host kernel
-and memory budget. Use a separate broker if you need machine isolation.
-The default Functions ZIP and Docker images omit this reader.
-
-Build the filter on Linux x86-64 with `libseccomp.so.2` (tested with
-libseccomp 2.5.3). In a clean Python 3.12 environment at the repository root:
-
-```sh
-python -m pip install --index-url "$PACKAGE_INDEX" --only-binary=:all: --require-hashes -r deploy/requirements-filter.txt
-python -m deploy.compile_policy
-python deploy/package.py --index "$PACKAGE_INDEX" --native-reader dist/allow.bpf
-```
-
-The compiler and packager both check the exact allowlist SHA-256. A different
-compiler output is rejected; do not update the pin just to make a build pass.
-Only the first two steps need Linux; the last uses `uv` and the verified
-filter. It installs [hash-locked reader wheels](converter/reader.lock) under
-`converter/packages/`, **not** in the guard's site-packages. Deploy
-`dist/guard-native.zip` without remote build. To include [Horizon](#horizon),
-add `--horizon "$MODEL_DIR"` to the last command and deploy the private
-`dist/guard-horizon-native.zip` instead. Do not publish models or build ZIPs.
-
-Set `MAIL_CONVERTER_NATIVE=true` and leave `MAIL_CONVERTER_PACKAGES`,
-`MAIL_CONVERTER_URL`, `MAIL_CONVERTER_RESOURCE` and `MAIL_CONVERTER_TOKEN_FILE`
-**unset**. Enable `MAIL_ATTACHMENT_PREVIEWS=true` separately for previews.
-Originals still require [individual consent](#one-original). With either
-feature enabled, a missing build pin, mixed settings or an invalid native
-switch rejects the policy rather than choosing another converter.
-
-Before each launch the [guard](guard/native_reader.py) checks the packaged
-reader tree and launcher against the build fingerprint. Do not add files,
-bytecode or links under `converter/`. Protect the entire deployment package:
-this detects mismatches, not administrators who can replace code and pins.
-The [child](converter/once.py) verifies all five namespace changes through
-`/proc`, clears its environment, sets resource limits and loads trusted code
-before receiving any document bytes. It closes all but two pipes, enters
-an empty read-only, non-executable tmpfs chroot, drops capabilities, disables
-privilege gains and dumps, and applies the [seccomp allowlist](deploy/compile_policy.py)
-to all threads. It verifies denials for sockets, files and other channels.
-Only then does the guard send one selected input over stdin. Output still
-goes through the same structure checks, masking and configured detector.
-
-The runtime must allow all those steps, including private mounts and
-`seccomp` filter synchronization. Validate on your actual worker image with
-synthetic documents before use and after platform changes. A missing or
-damaged dependency, failed isolation, incomplete handoff, timeout or invalid
-output cannot release a preview or original. A conversion failure yields
-`unavailable` for the affected batch item or an error on a single request.
-Documents needing additional codecs, font maps or other files after startup
-may be unreadable. An encrypted PDF can return `invalid` rather than
-`encrypted`; neither result includes content. Budget for two readers per
-guard process plus the host, message buffers and optional classifier.
-
-#### Direct local reader and separate broker
-
-These modes use [a disposable reader](converter/isolate.sh) on Debian/Ubuntu
-with `mount`, `prlimit`, `setpriv` and `capsh` in addition to the common
-prerequisites. Leave `MAIL_CONVERTER_NATIVE` unset.
-
-**Direct local reader.** On a compatible host, set `MAIL_CONVERTER_PACKAGES`
-to a dedicated absolute directory containing only reader dependencies.
-Install them separately from the guard's virtual environment and never put
-that directory on the guard's Python path. Leave all broker settings unset.
-For example, with the directory prepared by an administrator:
-
-```sh
-export MAIL_CONVERTER_PACKAGES=/opt/reader-packages
-python3.12 -m pip install --only-binary=:all: --target "$MAIL_CONVERTER_PACKAGES" -r converter/requirements.txt
-```
-
-Run the [local guard](#local-imap) with this variable and enable previews
-only after a synthetic test. No broker, bearer token for the converter,
-queue or Azure account is required. The reader shares the host kernel; use
-the separate broker if you need a separate machine boundary. Allow for up
-to two readers (384 MiB of virtual address space each) per guard process
-in addition to the guard, classifier and message buffers.
-
-The unified container image (`Dockerfile`, target `guard`) already bundles
-`/opt/reader-packages` with `MAIL_CONVERTER_MODE=contained` and Horizon Labs
-ONNX. On hosts with working user namespaces, `MAIL_CONVERTER_MODE=unshare`
-retains the `unshare`/`chroot` path. `MAIL_CONVERTER_PACKAGES` is prohibited
-on Functions, including in the native build. Use the native option above or an
-external gateway there.
-
-**Separate broker.** Run [the broker](converter/serve.py) on a dedicated
-host without mail credentials, cloud identity or agent access. Keep its
-random credential (at least 32 printable ASCII characters without spaces)
-outside the mounted directories.
-
-```sh
-python3.12 -m venv broker-env
-broker-env/bin/python -m pip install --only-binary=:all: -r requirements-local.txt
-broker-env/bin/python -m pip install --only-binary=:all: --target "$CONVERTER_PACKAGES" -r converter/requirements.txt
-export CONVERTER_PACKAGES CONVERTER_TOKEN_FILE
-broker-env/bin/python converter/serve.py
-```
-
-Set both paths to dedicated absolute locations before running the commands.
-The broker listens at `127.0.0.1:8093/convert` and authenticates a separate
-bearer token. For remote access use a protected HTTPS gateway, restrict it to
-the guard, disable body logging, caching and disk buffering, cap inputs and
-concurrency, and deny all unnecessary egress. On the guard set
-`MAIL_CONVERTER_URL` to an HTTPS URL with the exact path `/convert`, no
-query or fragment, and set either:
-
-- `MAIL_CONVERTER_RESOURCE`: the Entra resource URI. The gateway must verify
-  tenant, audience and the guard's specific managed identity, then replace
-  Authorization with the broker credential. The broker does not trust identity
-  headers or accept Entra tokens directly.
-- `MAIL_CONVERTER_TOKEN_FILE`: the separate shared credential. Plain HTTP
-  is accepted only for loopback. Never give this credential to the agent.
+`READY`. For development, set `MAIL_CONVERTER_PACKAGES` to a dedicated absolute
+reader dependency directory and `MAIL_CONVERTER_MODE=subprocess`.
 
 #### Isolation and limits
 
-Each reader runs in private user,
-network, mount, IPC and PID namespaces. It drops capabilities
-and uses a read-only chroot. The local and broker roots contain libraries,
-interpreter, parser, dependencies and an entropy source; the native root
-is empty. Input is stdin, not a path. Limits: 384 MiB virtual
-memory, 8 CPU seconds, 12 seconds wall time, 1 MiB output, 200,000 extracted
+Limits: 384 MiB virtual memory, 8 CPU seconds, 12 seconds wall time, 1 MiB output, 200,000 extracted
 characters, 16 sheets, 10,000 cells and 8,192 characters per cell. ZIP accepts
 up to 32 entries; Office packages up to 256 internal entries. Stored/deflated
 members share a 32 MiB expansion budget including the selected Office package;
@@ -456,12 +335,11 @@ docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   agent-mail-guard
 ```
 
-Without Docker, install `requirements-local.txt` on Python 3.12, set those
+Without Docker, install `requirements.txt` on Python 3.12, set those
 file paths (or direct `MAIL_TOKEN`, `IMAP_USER`, `IMAP_PASSWORD`,
 `MAIL_APPROVAL_API_TOKEN`, `MAIL_APPROVAL_SITE_TOKEN` environment variables),
 `MAIL_BACKEND=imap` and `IMAP_HOST`, then run `python local_server.py`.
-`MAIL_GUARD_MODE` defaults to `local` unless `MAIL_GUARD_MODE=azure` or
-`WEBSITE_HOSTNAME` is set. The server listens on `MAIL_BIND` (default
+`MAIL_GUARD_MODE` defaults to `local`; set it to `azure` for Azure. The server listens on `MAIL_BIND` (default
 `127.0.0.1` locally, `0.0.0.0` in Azure mode and Docker), `MAIL_PORT` or
 `PORT` (default `8080`, `MAIL_THREADS` default `8`). `GET /healthz` returns
 `200 {"status":"ok"}` without authentication or external I/O. It checks
@@ -476,8 +354,7 @@ and UID FETCH with BODY.PEEK. For Seznam, enable IMAP and use an application
 password where required. Protect it even on a read-only host: it may allow
 writes elsewhere. Securely injected `IMAP_USER` and `IMAP_PASSWORD`,
 `*_FILE` paths or Key Vault (`IMAP_VAULT_URL` + `IMAP_USER_SECRET_NAME` /
-`IMAP_PASSWORD_SECRET_NAME`, or legacy `KEY_VAULT_URI` + `IMAP_USER_SECRET` /
-`IMAP_PASSWORD_SECRET`) are supported.
+`IMAP_PASSWORD_SECRET_NAME`) are supported.
 
 **IMAP queries:** up to 64 terms. Use `from:`, `to:`, `cc:`, `bcc:`, `subject:`,
 free text, `"phrase"`, `-term`, `AND`, `OR`, `(from:a OR to:a)`, `subject:(one OR two)`,
@@ -494,7 +371,7 @@ not snapshots. Attachment filtering happens after pagination. Messages over
 
 ## Azure Container Apps Express
 
-[deploy/aca-express.bicep](deploy/aca-express.bicep) deploys the unified GHCR
+[deploy/main.bicep](deploy/main.bicep) deploys the unified GHCR
 monolith (`ghcr.io/tkubica12/agent-mail-guard:<tag>`) in a stateless
 `Microsoft.App/managedEnvironments@2026-03-02-preview` (`environmentMode: 'Express'`,
 no VNet, no Front Door, no `Secret` volumes) with `minReplicas: 0`,
@@ -510,7 +387,7 @@ and ignores `X-MS-CLIENT-PRINCIPAL-*` headers:
 
 | Setting | Meaning |
 |---|---|
-| `MAIL_GUARD_MODE` | Set `azure` for ACA Express (default `local` unless `WEBSITE_HOSTNAME` is set). |
+| `MAIL_GUARD_MODE` | Set `azure` for ACA Express (default `local`). |
 | `AZURE_CLIENT_ID` | Client ID GUID of the user-assigned managed identity passed as `client_id` to `IDENTITY_ENDPOINT`. |
 | `ENTRA_TENANT_ID` | Entra tenant GUID (`iss` must equal `https://login.microsoftonline.com/{tenant}/v2.0`, `ver == "2.0"`). |
 | `ENTRA_AUDIENCE` | Accepted API client GUID or `api://<GUID>` (normalized on both configuration and token `aud`). |
@@ -521,64 +398,8 @@ and ignores `X-MS-CLIENT-PRINCIPAL-*` headers:
 | `IMAP_VAULT_URL`, `IMAP_USER_SECRET_NAME`, `IMAP_PASSWORD_SECRET_NAME` | Key Vault URI and secret names fetched with the UAMI when `MAIL_BACKEND=imap`. |
 
 ```sh
-az bicep build --file deploy/aca-express.bicep --stdout > /dev/null
-```
-
-## Azure Functions
-
-The [Bicep template](deploy/main.bicep) targets Linux Flex Consumption,
-Python 3.12. Prepare a resource group with role-assignment permissions, a
-single-tenant Entra API registration accepting v2 tokens, and a separate
-caller identity. Use the API client ID as audience. The template does not
-create the mailbox, app registration, gateway, consent, vault or source grants.
-
-1. Deploy with `name`, `apiClientId`, `callerClientId`, `callerObjectId`,
-   `backend` and `endpoint`. For IMAP set `imapHost` (default `imap.seznam.cz`).
-   `attachmentPreviews` and `attachmentOriginals` default to false. For either,
-   set `nativeReader=true` with a [native package](#native-functions-reader)
-   **or** leave it false and supply `converterUrl` and `converterResource`
-   for a separate [gateway](#converter-host). Originals also require the
-   [owner site](#owner-site-setup) with its own managed identity.
-   `historicalAccess` defaults to false, independently of file approvals.
-   Do not pass mailbox credentials. Record `guardPrincipalId`, `guardUrl` and
-   `guardStorageName`.
-2. Grant only the guard's system-assigned identity access to the source:
-   **IMAP** uses a dedicated Key Vault URI as `endpoint` (`KEY_VAULT_URI`).
-   Grant Key Vault Secrets User on `imap-user` and `imap-password` only
-   (`IMAP_USER_SECRET`, `IMAP_PASSWORD_SECRET`). **Gmail** uses an existing
-   consented Azure Connector Gateway HTTPS MCP URL (`GMAIL_GATEWAY_MCP_URL`)
-   as `endpoint`. Limit invoke/read access to that server and connection,
-   and tools to `gmail_SearchEmails` and `gmail_GetEmail`.
-3. Before deploying code, require HTTPS and Easy Auth on **all** routes.
-   Restrict issuer, audience, application and caller. No exclusions or direct
-   worker access. The anonymous Functions binding relies on the platform to
-   [validate tokens and inject headers](https://learn.microsoft.com/azure/app-service/configure-authentication-user-identities).
-   The app checks `WEBSITE_HOSTNAME`, provider `aad` and, on mail routes,
-   membership in comma-separated `ALLOWED_CALLER_OBJECT_IDS`. It separately
-   restricts enrollment to the site principal. It does not verify Entra tokens
-   independently. Never use this host as a standalone server.
-4. [Stage the SDK](#build-inputs). Build with Python 3.12 and `uv` using your approved Python index. The
-   packager omits installer locks and command launchers that may contain
-   local build paths. With an authenticated Azure CLI, deploy the prebuilt
-   ZIP without remote build.
-   For [embedded Horizon](#horizon) or the [native reader](#native-functions-reader),
-   use the corresponding build options and ZIP instead.
-
-```sh
 az bicep build --file deploy/main.bicep --stdout > /dev/null
-python deploy/package.py --index "$PACKAGE_INDEX"
-az functionapp deployment source config-zip --resource-group "$GROUP" \
-  --name "$APP" --src dist/guard.zip --build-remote false
 ```
-
-Check anonymous and unlisted callers are rejected, then use an approved
-caller with synthetic mail before switching clients. Keep a rollback package.
-
-The guard requests managed identity tokens for `https://apihub.azure.com`
-or `https://vault.azure.net`, plus storage and the optional converter as
-configured. Gmail uses Gmail search syntax. The gateway
-client accepts MCP JSON or SSE (2025-03-26), up to 64 MiB per response and
-25 results per call. Missing or truncated bodies trigger a full read.
 
 ## HTTP API
 
@@ -758,7 +579,7 @@ and SHA-256 before parsing, downloads nothing and runs no model repository code.
 
 | `MAIL_DETECTOR` on the guard | Behavior |
 |---|---|
-| Unset | `embedded` in the unified GHCR image and `--horizon` ZIP builds; `off` in source and non-horizon ZIP builds |
+| Unset | `embedded` in the unified GHCR image; `off` in source |
 | `embedded` | In-process Horizon Labs ONNX (lazy-loaded on first evaluation; default in the unified GHCR image) |
 | `local` | Separate authenticated worker on loopback |
 | `off` | Explicitly skip the model (for tests), never the mandatory rules |
@@ -777,26 +598,13 @@ not raw file bytes. It checks up to 4,800 characters per chunk
 with 256 overlap, using CPU ONNX Runtime in 512-token windows with 64 overlap.
 An injection score at least as high as the safe score counts as a detection.
 
-**Embedded:** set `MODEL_DIR` to the asset directory at build time:
+**Embedded:** The image build downloads the pinned assets and verifies their
+SHA-256 digests. The runtime shares the guard's identity and memory. Each
+Python process initializes once on the first eligible message, serializes
+inference and requires restart after failed initialization. Measure cold
+starts, long messages and concurrency before sizing.
 
-```sh
-python deploy/package.py --index "$PACKAGE_INDEX" --horizon "$MODEL_DIR"
-```
-
-Deploy `dist/guard-horizon.zip` privately without remote build. It contains
-Linux x86-64 dependencies and the verified files under `models/horizon/`.
-Never publish the ZIP or weights. No additional service or credential is
-needed, but the runtime shares the guard's identity and memory. Each Python
-process initializes once on the first eligible message, serializes inference
-and requires restart after failed initialization. Start with one worker,
-small pages and enough memory for both model and host. Avoid 512 MB instances.
-Measure cold starts, long messages and concurrency before sizing.
-
-The Bicep `detector` parameter accepts `embedded`, `off` or `''` (default,
-omit the setting). Set `embedded` explicitly to reject an accidental switch
-to the small ZIP. Missing assets never disable inspection in the private build.
-
-**Separate worker:** install `requirements-worker.txt` in an isolated Python
+**Separate worker:** install `requirements.txt` in an isolated Python
 3.12 environment. Set `MAIL_PROMPT_MODEL` to the asset directory on the worker.
 Give both worker and guard a separate random ASCII secret of at least 32
 characters via `MAIL_PROMPT_TOKEN_FILE`. Set `MAIL_PROMPT_PORT` on both if
@@ -849,7 +657,7 @@ The guard itself [verifies each approval](#decision-verification).
    owner opens the notification, signs in and compares the code without
    retyping it. Otherwise they sign in at the bookmarked site and enter the code.
    Check the mailbox, operation, exclusive UTC end date, duration, search/read/preview
-   budgets, reason and expiry. Each review replaces the previous challenge.
+   budgets, reason and expiry. Each review creates a fresh challenge.
    Approval requires fresh WebAuthn user verification even when signed in. The
    code, login, click, polling ID or a stored status alone cannot grant access.
 5. As the original caller, poll `/api/exception_status` with `{"request_id":"…"}`
@@ -969,10 +777,9 @@ Its bilingual titles, labels and field types define the review. Each operation
 uses its own name as purpose: `history` or `attachment`. Callers cannot set
 these bindings.
 
-**Azure Functions**
+**Azure Container Apps Express**
 
-1. Deploy the guard and [Kit on Azure Functions Flex Consumption](https://github.com/tkubica12/agent-approval-kit/blob/v0.2.4/deploy/README.md#azure-functions-flex-consumption)
-   with separate managed identities and storage.
+1. Deploy the guard and Kit with separate managed identities and storage.
    In the Kit app entry set `enrollment_url` to the guard's
    enrollment endpoint (e.g. `https://guard.example.org/api/owner_enrollment`) and `enrollment_resource`
    to the guard API registration. Use the client GUID or a registered
@@ -980,7 +787,7 @@ these bindings.
    dedicated enrollment-only role, never a mail role.
 2. Set `approvalOrigin`, `approvalAppId`, `approvalAudience`, `approvalOwner`,
    `approvalGoogleClientId`, `approvalOwnerEmail`, `approvalSiteObjectId`
-   and `approvalSiteClientId` in [main.bicep](deploy/main.bicep). The site
+   in [main.bicep](deploy/main.bicep). The site
    IDs identify the Kit managed identity. The guard checks
    `MAIL_APPROVAL_SITE_OBJECT_ID` independently of the mail allowlist and
    rejects any overlap. The template uses the guard name as mailbox ID and
@@ -1044,8 +851,8 @@ use Python 3.12, a virtual environment and your approved package index:
 python -m venv .venv
 . .venv/bin/activate
 python deploy/kit.py "$KIT_DIR"
-python -m pip install -r requirements.txt -r requirements-local.txt -r requirements-mcp.txt -r converter/requirements.txt -r "$KIT_DIR/requirements-local.txt"
-PYTHONPATH="$KIT_DIR" python -m unittest discover -s tests -v
+python -m pip install -r requirements.txt -r requirements-mcp.txt -r converter/requirements.txt -r "$KIT_DIR/requirements-local.txt"
+PYTHONPATH="$KIT_DIR" python -m unittest discover -v
 ```
 
 Tests use synthetic mail, fake providers, loopback HTTP, a stdio subprocess
@@ -1053,15 +860,8 @@ and simulated sign-in and authenticator data. No real mailbox is required.
 The suite exercises read-only status lookups, mocks Web Push delivery and
 checks code comparison and passkey verification. Polling fault tests use
 only local peers.
-For the additional real Linux reader case, set `MAIL_TEST_READER_PACKAGES`
-to the dedicated absolute [reader dependency directory](#converter-host)
-and run the suite as an unprivileged user. It exercises all five formats
-and a separate ZIP member selection. Otherwise that case is skipped.
-On Linux the suite also checks the native reader's pipe handshake, deadline
-and output limits. Set `MAIL_TEST_NATIVE_ZIP` to a **trusted** locally built
-`--native-reader` ZIP to compare all five formats and selected members with
-the reference parser and verify rejection of altered files. The test runs
-code from that ZIP in a temporary directory; never use a mail attachment.
+On Linux the suite also checks the contained reader's pipe handshake, deadline
+and output limits. The container smoke test exercises PDF and DOCX conversion.
 
 The [offline simulator](guard/simulate.py) reads one RFC 5322 message from
 stdin (up to 40 MiB). Repeat `--label` for folders and use `--received` with
@@ -1070,9 +870,7 @@ use synthetic data only.
 
 To exercise a running worker, set `PYTHONPATH` to the checkout root and use
 the worker token file with `python tests/measure_worker.py` and
-`python tests/measure_context.py`. For the embedded build, extract the ZIP
-to a clean directory on Linux and run
-`python3.12 -BIS tests/measure_embedded.py "$EXTRACTED_DIR"`.
+`python tests/measure_context.py`.
 
 To add a provider, implement [Provider](guard/model.py) in a trusted service
 and expose only [Guard](guard/service.py) results. Return full decoded text,

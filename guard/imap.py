@@ -398,14 +398,10 @@ def _imap_secret(key: str) -> str:
 class ImapBackend:
     @contextmanager
     def _connect(self):
-        vault_url = os.getenv("IMAP_VAULT_URL", "").strip()
-        legacy_vault = os.getenv("KEY_VAULT_URI", "").strip()
-        if vault_url and legacy_vault and vault_url.rstrip("/") != legacy_vault.rstrip("/"):
-            raise ValueError("Conflicting IMAP vault configuration")
-        vault = vault_url or legacy_vault
+        vault = os.getenv("IMAP_VAULT_URL", "").strip()
         if vault:
-            user_secret = os.getenv("IMAP_USER_SECRET_NAME") or os.getenv("IMAP_USER_SECRET") or "imap-user"
-            password_secret = os.getenv("IMAP_PASSWORD_SECRET_NAME") or os.getenv("IMAP_PASSWORD_SECRET") or "imap-password"
+            user_secret = os.getenv("IMAP_USER_SECRET_NAME") or "imap-user"
+            password_secret = os.getenv("IMAP_PASSWORD_SECRET_NAME") or "imap-password"
             user = key_vault_secret(vault, user_secret)
             password = key_vault_secret(vault, password_secret)
         else:

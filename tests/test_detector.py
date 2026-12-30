@@ -14,15 +14,14 @@ from unittest.mock import Mock, patch
 from waitress import create_server
 
 from deploy import fetch_horizon, kit
-from deploy.package import build
-from guard import horizon, native_reader
+from guard import horizon
 from guard.detector import LocalShield, chunks, configured_detector
 from guard.gmail import GmailBackend
 from guard.http import dispatch
 from guard.model import Attachment, Message
 from guard.service import Guard, Policy
 from prompt_worker import application
-from test_policy import Fake, PAN, RC
+from tests.test_policy import Fake, PAN, RC
 
 
 class DetectorTests(unittest.TestCase):
@@ -84,104 +83,9 @@ class DetectorTests(unittest.TestCase):
                 self.assertNotIn("emails", result)
                 backend.return_value.search.assert_not_called()
 
-    def test_linux_packages_are_readable_by_a_different_worker_user(self):
-        def install(command, check):
-            target = Path(command[command.index("--target") + 1])
-            target.mkdir(parents=True)
-            (target / "dependency.py").write_bytes(b"dependency")
-            (target / ".lock").touch()
-            (target / "bin").mkdir()
-            (target / "bin" / "tool.exe").write_bytes(b"build host path")
 
-        with tempfile.TemporaryDirectory() as temp, patch("deploy.package.subprocess.run", install), \
-                patch.object(horizon, "verified", return_value=b"fixture"):
-            root = Path(temp)
-            for options in ({}, {"horizon": root}):
-                with self.subTest(options=options):
-                    build(root / "app.zip", "unused", **options)
-                    with zipfile.ZipFile(root / "app.zip") as archive:
-                        self.assertEqual(archive.read(".python_packages/lib/site-packages/dependency.py"), b"dependency")
-                        self.assertNotIn(".python_packages/lib/site-packages/bin/tool.exe", archive.namelist())
-                        self.assertNotIn(".python_packages/lib/site-packages/.lock", archive.namelist())
-                        self.assertIn("guard/__init__.py", archive.namelist())
-                        for name, data in kit.verified().items():
-                            self.assertEqual(archive.read(name), data)
-                        self.assertNotIn("guard/native_reader.py", archive.namelist())
-                        self.assertFalse(any(name.startswith("converter/") for name in archive.namelist()))
-                        if "horizon" in options:
-                            for name in horizon.ASSETS:
-                                self.assertEqual(archive.read(f"{horizon.MODEL_DIR}/{name}"), b"fixture")
-                        for entry in archive.infolist():
-                            self.assertEqual(entry.create_system, 3, entry.filename)
-                            self.assertEqual(entry.external_attr >> 16, 0o100644, entry.filename)
-                            self.assertEqual(entry.compress_type, zipfile.ZIP_DEFLATED, entry.filename)
 
-    def test_native_build_checks_filter_and_separates_verified_dependencies(self):
-        def install(command, check):
-            target = Path(command[command.index("--target") + 1])
-            target.mkdir(parents=True)
-            if target.name != "site-packages":
-                self.assertIn("--require-hashes", command)
-                self.assertEqual(Path(command[-1]).name, "reader.lock")
-                (target / "reader_only.py").write_bytes(b"fixture")
 
-        with tempfile.TemporaryDirectory() as temp, patch("deploy.package.subprocess.run", side_effect=install) as run:
-            root = Path(temp)
-            policy, output = root / "filter", root / "guard.zip"
-            policy.write_bytes(b"test only")
-            with self.assertRaises(ValueError):
-                build(output, "unused", native_reader=policy)
-            run.assert_not_called()
-            with patch.object(native_reader, "FILTER_SHA256", hashlib.sha256(policy.read_bytes()).hexdigest()), \
-                    patch.object(horizon, "verified", return_value=b"fixture"):
-                build(output, "unused", horizon=root, native_reader=policy)
-            with zipfile.ZipFile(output) as archive:
-                names = archive.namelist()
-                self.assertIn("approval_kit/LICENSE", names)
-                self.assertIn("converter/packages/reader_only.py", names)
-                self.assertNotIn(".python_packages/lib/site-packages/reader_only.py", names)
-                self.assertNotIn("converter/serve.py", names)
-                stamp = native_reader.fingerprint((n, archive.read(n)) for n in names
-                                                  if n.startswith("converter/") or n == "guard/native_reader.py")
-                self.assertIn(stamp.encode(), archive.read("guard/__init__.py"))
-                self.assertIn(b"embedded", archive.read("guard/__init__.py"))
-
-    def test_modified_approval_sdk_is_not_packaged(self):
-        sources = kit.verified()
-        with tempfile.TemporaryDirectory() as temp, patch.object(kit, "ROOT", Path(temp)):
-            (Path(temp) / "approval_kit").mkdir()
-            for name, data in sources.items():
-                (Path(temp) / name).write_bytes(data)
-            (Path(temp) / "approval_kit" / "client.py").write_bytes(b"changed")
-            with patch("deploy.package.subprocess.run") as install, self.assertRaises(ValueError):
-                build(Path(temp) / "app.zip", "unused")
-            install.assert_not_called()
-
-    def test_private_package_default_survives_missing_assets(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            package = root / "guard.zip"
-            with patch("deploy.package.subprocess.run"), patch.object(horizon, "verified", return_value=b"fixture"):
-                build(package, "unused", horizon=root)
-            with zipfile.ZipFile(package) as archive:
-                for name in archive.namelist():
-                    if name.startswith("guard/"):
-                        archive.extract(name, root)
-            # Isolate imports from both the checkout and any installed ML runtime.
-            subprocess.run([sys.executable, "-IS", "-c", """
-import os, sys
-from unittest.mock import Mock
-sys.path.insert(0, '.')
-os.environ.pop('MAIL_DETECTOR', None)
-from guard.detector import configured_detector
-from guard.model import Message
-from guard.service import Guard
-guard = Guard(Mock(), detector=configured_detector())
-result = guard.read_result(Message('m', text='private body'), 500)
-assert result['security_category'] == 'detector_unavailable' and result['body'] is None
-os.environ['MAIL_DETECTOR'] = 'off'
-assert configured_detector() is None
-"""], cwd=root, check=True, capture_output=True)
 
     def test_embedded_initializes_once_across_requests(self):
         with patch.object(horizon, "embedded", horizon.EmbeddedShield()), \

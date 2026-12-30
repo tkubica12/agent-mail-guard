@@ -11,11 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import Request
 
-from . import NATIVE_READER_SHA256
-from .azure import managed_identity_token, open_request
 from .model import NotFound, UserError
 from .numbers import number_spans
 from .pickup import Pickup
@@ -93,46 +89,23 @@ def inventory(msg, policy, pickup):
     return files
 
 
-def native_version():
-    enabled = os.getenv("MAIL_CONVERTER_NATIVE", "false")
-    if enabled == "false":
-        return None
-    if (enabled != "true" or not NATIVE_READER_SHA256
-            or any(key in os.environ for key in ("MAIL_CONVERTER_PACKAGES", "MAIL_CONVERTER_MODE",
-                                                "MAIL_CONVERTER_URL", "MAIL_CONVERTER_RESOURCE",
-                                                "MAIL_CONVERTER_TOKEN_FILE"))):
-        raise ValueError("Native conversion requires a dedicated reader build and no other converter")
-    return NATIVE_READER_SHA256
-
-
 def converter_mode() -> str | None:
     raw = os.getenv("MAIL_CONVERTER_MODE")
     if raw is not None:
         normalized = raw.strip().lower()
-        if normalized not in ("contained", "subprocess", "unshare"):
+        if normalized not in ("contained", "subprocess"):
             raise ValueError("Unsupported MAIL_CONVERTER_MODE")
         if "MAIL_CONVERTER_PACKAGES" not in os.environ:
             raise ValueError("MAIL_CONVERTER_MODE requires MAIL_CONVERTER_PACKAGES")
-        return "contained" if normalized in ("contained", "subprocess") else "unshare"
+        return "contained"
     if "MAIL_CONVERTER_PACKAGES" in os.environ:
-        packages = Path(os.environ["MAIL_CONVERTER_PACKAGES"])
-        bpf = Path(__file__).resolve().parents[1] / "converter" / "allow.bpf"
-        if packages == Path("/opt/reader-packages") and bpf.is_file():
-            return "contained"
-        return "unshare"
+        return "contained"
     return None
 
 
 def convert(raw, kind, member):
-    version = native_version()
-    if version:
-        from .native_reader import isolated
-        return isolated(raw, kind, member, version)
     if "MAIL_CONVERTER_PACKAGES" in os.environ:
-        if any(key in os.environ for key in ("MAIL_CONVERTER_URL", "MAIL_CONVERTER_RESOURCE",
-                                              "MAIL_CONVERTER_TOKEN_FILE", "FUNCTIONS_WORKER_RUNTIME", "WEBSITE_HOSTNAME")):
-            raise ValueError("Configure exactly one supported converter")
-        mode = converter_mode()
+        converter_mode()
         packages = Path(os.environ["MAIL_CONVERTER_PACKAGES"])
         if not packages.is_absolute() or packages.resolve(strict=True) != packages:
             raise ValueError("Use an absolute, dedicated reader directory")
@@ -144,34 +117,9 @@ def convert(raw, kind, member):
         if (packages.name in ("site-packages", "dist-packages") or any(p.is_relative_to(packages) for p in protected)
                 or not all((packages / module / "__init__.py").is_file() for module in ("defusedxml", "pdfplumber"))):
             raise ValueError("Use a reader-only dependency directory")
-        if mode == "contained":
-            from converter.subprocess_reader import isolated
-            return isolated(raw, kind, member, packages)
-        from converter.serve import isolated
-        return json.loads(isolated(raw, kind, member, packages))
-
-    url = os.environ["MAIL_CONVERTER_URL"]
-    parsed = urlsplit(url)
-    if (parsed.path != "/convert" or not parsed.hostname or parsed.username is not None or parsed.fragment
-            or parsed.query or parsed.scheme not in ("http", "https")):
-        raise ValueError("Invalid converter URL")
-    if "MAIL_CONVERTER_TOKEN_FILE" in os.environ:
-        if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "::1"):
-            raise ValueError("Use HTTPS")
-        token = Path(os.environ["MAIL_CONVERTER_TOKEN_FILE"]).read_text("ascii").strip()
-        if len(token) < 32:
-            raise ValueError("Missing converter credential")
-    else:
-        if parsed.scheme != "https":
-            raise ValueError("Use HTTPS")
-        token = managed_identity_token(os.environ["MAIL_CONVERTER_RESOURCE"])
-    req = Request(url, data=raw, headers={"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
-                                         "X-Document-Format": kind, "X-Member-Index": str(member)})
-    with open_request(req, timeout=16) as response:
-        data = response.read(MAX_OUTPUT + 1)
-        if response.status != 200 or len(data) > MAX_OUTPUT:
-            raise ValueError("Bad conversion")
-        return json.loads(data)
+        from converter.subprocess_reader import isolated
+        return isolated(raw, kind, member, packages)
+    raise ValueError("MAIL_CONVERTER_PACKAGES is required for conversion")
 
 
 def _column(col):

@@ -10,7 +10,7 @@ from guard.http import dispatch
 from guard.imap import INFO, ImapBackend, _decode_id
 from guard.model import StaleCursor, SyncUnavailable, UserError
 from guard.service import Guard, Policy
-from test_providers import Mailbox, sample
+from tests.test_providers import Mailbox, sample
 
 
 class IncrementalMailbox(Mailbox):

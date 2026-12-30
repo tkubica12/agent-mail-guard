@@ -21,7 +21,7 @@ from approval_kit import Busy, SlowDown, Unavailable
 from approval_kit.client import EVALUATE, REQUESTS
 from guard import poll
 from guard.approval import Collection, NotConfigured, PollUnavailable, ReevaluationUnavailable, client
-from test_exceptions import http_reply, settings
+from tests.test_exceptions import http_reply, settings
 
 TASK = b'{"task":{"status":"pending"}}'
 JSON = b"Content-Type: application/json\r\n"

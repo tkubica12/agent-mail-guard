@@ -83,11 +83,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-
       - name: Stage pinned Agent Approval Kit SDK
         run: |
           set -euo pipefail
@@ -96,13 +91,12 @@ jobs:
           git -C "$KIT_DIR" checkout --quiet --detach "$APPROVAL_KIT_COMMIT"
           python deploy/kit.py "$KIT_DIR"
 
-      - name: Install test and packaging dependencies
+      - name: Install test dependencies
         run: |
           set -euo pipefail
           KIT_DIR="$RUNNER_TEMP/agent-approval-kit"
           python -m pip install --only-binary=:all: \
             -r requirements.txt \
-            -r requirements-local.txt \
             -r requirements-mcp.txt \
             -r converter/requirements.txt \
             -r "$KIT_DIR/requirements-local.txt"
@@ -112,93 +106,13 @@ jobs:
       - name: Run offline unit tests
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/agent-approval-kit" python -m unittest discover -s tests -v
+          PYTHONPATH="$RUNNER_TEMP/agent-approval-kit" python -m unittest discover -v
 
       - name: Validate Bicep templates
         run: |
           set -euo pipefail
           az bicep build --file deploy/main.bicep --stdout > /dev/null
-          az bicep build --file deploy/aca-express.bicep --stdout > /dev/null
-
-      - name: Validate deploy/operations.json and deterministic Functions ZIPs
-        run: |
-          set -euo pipefail
-          python -m deploy.compile_policy
-          python deploy/package.py --index "$PYTHON_INDEX" --output dist/guard-1.zip
-          python deploy/package.py --index "$PYTHON_INDEX" --output dist/guard-2.zip
-          python deploy/package.py --index "$PYTHON_INDEX" --native-reader dist/allow.bpf --output dist/guard-native-1.zip
-          python deploy/package.py --index "$PYTHON_INDEX" --native-reader dist/allow.bpf --output dist/guard-native-2.zip
-          python - <<'EOF'
-          import hashlib
-          import json
-          import subprocess
-          import sys
-          import tempfile
-          import zipfile
-          from pathlib import Path
-
-          from deploy import kit
-          from guard.http import ROUTES
-          from guard.native_reader import FILTER_SHA256, fingerprint
-
-          ops = json.loads(Path("deploy/operations.json").read_text(encoding="utf-8"))
-          assert isinstance(ops, dict) and set(ops) == {"history", "attachment"}
-          for name, spec in ops.items():
-              assert spec.get("purpose") == name
-              assert set(spec.get("title", {})) >= {"en", "cs"}
-              assert set(spec.get("labels", {})) == set(spec.get("fields", {}))
-
-          def sha256(path: Path) -> str:
-              return hashlib.sha256(path.read_bytes()).hexdigest()
-
-          for base in ("guard", "guard-native"):
-              assert sha256(Path(f"dist/{base}-1.zip")) == sha256(Path(f"dist/{base}-2.zip"))
-
-          expected_routes = sorted(set(ROUTES) | {"owner_enrollment"})
-          expected_host = json.loads(Path("host.json").read_text(encoding="utf-8"))
-          expected_kit = kit.verified()
-
-          for zip_path, is_native in ((Path("dist/guard-1.zip"), False), (Path("dist/guard-native-1.zip"), True)):
-              with zipfile.ZipFile(zip_path) as zf:
-                  infos = zf.infolist()
-                  names = {info.filename for info in infos}
-                  for info in infos:
-                      assert info.create_system == 3
-                      assert (info.external_attr >> 16) == 0o100644
-                      assert "__pycache__" not in Path(info.filename).parts
-                  assert json.loads(zf.read("host.json").decode("utf-8")) == expected_host
-                  for asset_name, expected_bytes in expected_kit.items():
-                      assert zf.read(asset_name) == expected_bytes
-                  if is_native:
-                      assert hashlib.sha256(zf.read("converter/allow.bpf")).hexdigest() == FILTER_SHA256
-                      reader_items = [
-                          (n, zf.read(n))
-                          for n in names
-                          if n == "guard/native_reader.py" or n.startswith("converter/")
-                      ]
-                      expected_fp = fingerprint(reader_items)
-                  else:
-                      expected_fp = None
-                  with tempfile.TemporaryDirectory() as tmp:
-                      zf.extractall(tmp)
-                      check_code = """
-          import json, sys
-          sys.path[:0] = [sys.argv[1], sys.argv[1] + "/.python_packages/lib/site-packages"]
-          import guard
-          import function_app
-          triggers = [
-              binding
-              for fn in function_app.app.get_functions()
-              for binding in json.loads(fn.get_function_json())["bindings"]
-              if binding["type"] == "httpTrigger"
-          ]
-          assert all(t["methods"] == ["POST"] for t in triggers)
-          print(json.dumps({"routes": sorted(t["route"] for t in triggers), "native_sha": getattr(guard, "NATIVE_READER_SHA256", None)}))
-          """
-                      data = json.loads(subprocess.check_output([sys.executable, "-IBS", "-c", check_code, tmp], text=True))
-                      assert data["routes"] == expected_routes
-                      assert data["native_sha"] == expected_fp
-          EOF
+          az bicep lint --file deploy/main.bicep
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -404,67 +318,3 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-
-  release-zip:
-    name: Publish Azure Functions ZIPs to GitHub Release
-    needs: test
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout verified release commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.test.outputs.commit }}
-          persist-credentials: false
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-
-      - name: Stage pinned Agent Approval Kit SDK
-        run: |
-          set -euo pipefail
-          KIT_DIR="$RUNNER_TEMP/agent-approval-kit"
-          git clone --quiet "$APPROVAL_KIT_REPO" "$KIT_DIR"
-          git -C "$KIT_DIR" checkout --quiet --detach "$APPROVAL_KIT_COMMIT"
-          python deploy/kit.py "$KIT_DIR"
-
-      - name: Build deterministic Linux x86_64 Flex Consumption ZIPs
-        run: |
-          set -euo pipefail
-          python -m pip install --index-url "$PYTHON_INDEX" --only-binary=:all: --require-hashes \
-            -r deploy/requirements-filter.txt
-          python -m deploy.compile_policy
-          python deploy/package.py --index "$PYTHON_INDEX"
-          python deploy/package.py --index "$PYTHON_INDEX" --native-reader dist/allow.bpf
-          (
-            cd dist
-            sha256sum guard.zip guard-native.zip > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
-
-      - name: Upload ZIP artifacts and SHA256SUMS.txt to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.test.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            flags=(--verify-tag --title "$RELEASE_TAG" --generate-notes)
-            if [[ "$RELEASE_TAG" == *-* ]]; then
-              flags+=(--prerelease)
-            fi
-            gh release create "$RELEASE_TAG" "${flags[@]}"
-          fi
-          gh release upload "$RELEASE_TAG" \
-            dist/guard.zip \
-            dist/guard-native.zip \
-            dist/SHA256SUMS.txt \
-            --clobber

@@ -10,12 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from authenticator import GOOGLE, OWNER, GoogleIssuer, TestKey, enrollment, login
+from tests.authenticator import GOOGLE, OWNER, GoogleIssuer, TestKey, enrollment, login
 from approval_kit.proof import encode
 from guard.approval import enrollment_response, trust
 from guard.service import Guard, Policy
-from test_exceptions import REQUEST, fixture, google, post, settings
-from test_quota import Blob
+from tests.test_exceptions import REQUEST, fixture, google, post, settings
+from tests.test_quota import Blob
 
 HOUR = 3600
 

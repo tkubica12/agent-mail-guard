@@ -382,7 +382,7 @@ class IMAP(unittest.TestCase):
                 self.assertEqual(Guard(backend).search()["withheld"], 2)
 
     def test_tls_and_vault(self):
-        env = {"IMAP_HOST": "imap.seznam.cz", "KEY_VAULT_URI": "https://example.vault.azure.net/"}
+        env = {"IMAP_HOST": "imap.seznam.cz", "IMAP_VAULT_URL": "https://example.vault.azure.net/"}
         with patch.dict("os.environ", env, clear=True), patch("guard.imap.ReadOnlyIMAP") as client, \
                 patch("guard.imap.key_vault_secret", side_effect=["user@example.org", "dummy"]) as lookup:
             connection = client.return_value.__enter__.return_value

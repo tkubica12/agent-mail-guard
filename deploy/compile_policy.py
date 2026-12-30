@@ -10,7 +10,7 @@ import tempfile
 
 import pyseccomp as sc
 
-from guard.native_reader import FILTER_SHA256
+from converter.subprocess_reader import FILTER_SHA256
 
 
 def build(output):

@@ -20,7 +20,7 @@ env:
 
 jobs:
   test:
-    name: Unit tests & Functions ZIP
+    name: Unit tests & Bicep
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -33,11 +33,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-
       - name: Stage pinned Agent Approval Kit SDK
         run: |
           set -euo pipefail
@@ -46,13 +41,12 @@ jobs:
           git -C "$KIT_DIR" checkout --quiet --detach "$APPROVAL_KIT_COMMIT"
           python deploy/kit.py "$KIT_DIR"
 
-      - name: Install test and packaging dependencies
+      - name: Install test dependencies
         run: |
           set -euo pipefail
           KIT_DIR="$RUNNER_TEMP/agent-approval-kit"
           python -m pip install --only-binary=:all: \
             -r requirements.txt \
-            -r requirements-local.txt \
             -r requirements-mcp.txt \
             -r converter/requirements.txt \
             -r "$KIT_DIR/requirements-local.txt"
@@ -62,139 +56,32 @@ jobs:
       - name: Run offline unit tests
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/agent-approval-kit" python -m unittest discover -s tests -v
+          PYTHONPATH="$RUNNER_TEMP/agent-approval-kit" python -m unittest discover -v
 
-      - name: Validate deploy/operations.json
+      - name: Validate approval operations
         run: |
           python - <<'EOF'
           import json
           from pathlib import Path
 
           ops = json.loads(Path("deploy/operations.json").read_text(encoding="utf-8"))
-          assert isinstance(ops, dict) and set(ops) == {"history", "attachment"}, f"Unexpected operations: {set(ops)}"
+          assert isinstance(ops, dict) and set(ops) == {"history", "attachment"}
           for name, spec in ops.items():
-              assert spec.get("purpose") == name, f"{name}: purpose mismatch"
-              title = spec.get("title")
-              assert isinstance(title, dict) and set(title) >= {"en", "cs"}, f"{name}: missing bilingual title"
-              assert all(isinstance(title[k], str) and title[k].strip() for k in ("en", "cs")), f"{name}: empty title"
-              fields = spec.get("fields")
-              labels = spec.get("labels")
-              assert isinstance(fields, dict) and fields, f"{name}: missing fields"
-              assert isinstance(labels, dict) and set(labels) == set(fields), f"{name}: labels/fields mismatch"
-              for field, ftype in fields.items():
-                  assert isinstance(ftype, str) and ftype.strip(), f"{name}.{field}: invalid type"
-                  flabel = labels[field]
-                  assert isinstance(flabel, dict) and set(flabel) >= {"en", "cs"}, f"{name}.{field}: missing bilingual label"
-                  assert all(isinstance(flabel[k], str) and flabel[k].strip() for k in ("en", "cs")), f"{name}.{field}: empty label"
-          print("Validated deploy/operations.json:", sorted(ops))
+              assert spec.get("purpose") == name
+              title, fields, labels = spec.get("title"), spec.get("fields"), spec.get("labels")
+              assert isinstance(title, dict) and all(isinstance(title.get(k), str) and title[k].strip() for k in ("en", "cs"))
+              assert isinstance(fields, dict) and fields and isinstance(labels, dict) and set(labels) == set(fields)
+              for field, field_type in fields.items():
+                  assert isinstance(field_type, str) and field_type.strip()
+                  label = labels[field]
+                  assert isinstance(label, dict) and all(isinstance(label.get(k), str) and label[k].strip() for k in ("en", "cs"))
           EOF
 
       - name: Validate Bicep templates
         run: |
           set -euo pipefail
           az bicep build --file deploy/main.bicep --stdout > /dev/null
-          az bicep build --file deploy/aca-express.bicep --stdout > /dev/null
-
-      - name: Build and verify deterministic Azure Functions ZIPs
-        run: |
-          set -euo pipefail
-          python -m deploy.compile_policy
-          python deploy/package.py --index "$PYTHON_INDEX" --output dist/guard-1.zip
-          python deploy/package.py --index "$PYTHON_INDEX" --output dist/guard-2.zip
-          python deploy/package.py --index "$PYTHON_INDEX" --native-reader dist/allow.bpf --output dist/guard-native-1.zip
-          python deploy/package.py --index "$PYTHON_INDEX" --native-reader dist/allow.bpf --output dist/guard-native-2.zip
-          python - <<'EOF'
-          import hashlib
-          import json
-          import subprocess
-          import sys
-          import tempfile
-          import zipfile
-          from pathlib import Path
-
-          from deploy import kit
-          from guard.http import ROUTES
-          from guard.native_reader import FILTER_SHA256, fingerprint
-
-          def sha256(path: Path) -> str:
-              return hashlib.sha256(path.read_bytes()).hexdigest()
-
-          for base in ("guard", "guard-native"):
-              first = Path(f"dist/{base}-1.zip")
-              second = Path(f"dist/{base}-2.zip")
-              h1, h2 = sha256(first), sha256(second)
-              assert h1 == h2, f"{base}.zip is not deterministic: {h1} != {h2}"
-              print(f"{base}.zip deterministic SHA-256: {h1}")
-
-          expected_routes = sorted(set(ROUTES) | {"owner_enrollment"})
-          expected_host = json.loads(Path("host.json").read_text(encoding="utf-8"))
-          expected_kit = kit.verified()
-
-          for zip_path, is_native in ((Path("dist/guard-1.zip"), False), (Path("dist/guard-native-1.zip"), True)):
-              with zipfile.ZipFile(zip_path) as zf:
-                  infos = zf.infolist()
-                  names = {info.filename for info in infos}
-                  assert infos, f"{zip_path}: empty archive"
-                  for info in infos:
-                      assert info.create_system == 3, f"{zip_path}: {info.filename} create_system={info.create_system}"
-                      mode = info.external_attr >> 16
-                      assert mode == 0o100644, f"{zip_path}: {info.filename} mode={oct(mode)}, expected 0o100644"
-                      parts = Path(info.filename).parts
-                      assert "__pycache__" not in parts, f"{zip_path}: unexpected __pycache__: {info.filename}"
-                      if info.filename.startswith(".python_packages/lib/site-packages/"):
-                          rel = info.filename.removeprefix(".python_packages/lib/site-packages/")
-                          top = rel.split("/", 1)[0]
-                          assert top not in (".lock", "bin", "Scripts"), f"{zip_path}: forbidden site-packages entry {info.filename}"
-
-                  assert "host.json" in names, f"{zip_path}: missing host.json"
-                  packaged_host = json.loads(zf.read("host.json").decode("utf-8"))
-                  assert packaged_host.get("version") == "2.0", f"{zip_path}: unexpected host.json version"
-                  assert packaged_host == expected_host, f"{zip_path}: host.json differs from repository"
-
-                  for asset_name, expected_bytes in expected_kit.items():
-                      assert asset_name in names, f"{zip_path}: missing {asset_name}"
-                      assert zf.read(asset_name) == expected_bytes, f"{zip_path}: {asset_name} content mismatch"
-
-                  if is_native:
-                      assert "converter/allow.bpf" in names, f"{zip_path}: missing converter/allow.bpf"
-                      assert hashlib.sha256(zf.read("converter/allow.bpf")).hexdigest() == FILTER_SHA256
-                      for req in ("guard/native_reader.py", "converter/once.py", "converter/extract.py"):
-                          assert req in names, f"{zip_path}: missing {req}"
-                      reader_items = [
-                          (n, zf.read(n))
-                          for n in names
-                          if n == "guard/native_reader.py" or n.startswith("converter/")
-                      ]
-                      assert any(n.startswith("converter/packages/") for n, _ in reader_items)
-                      assert not any(n.startswith("converter/packages/") and n.endswith(".pth") for n, _ in reader_items)
-                      expected_fp = fingerprint(reader_items)
-                  else:
-                      assert not any(n.startswith("converter/") or n == "guard/native_reader.py" for n in names)
-                      expected_fp = None
-
-                  with tempfile.TemporaryDirectory() as tmp:
-                      zf.extractall(tmp)
-                      check_code = """
-          import json, sys
-          sys.path[:0] = [sys.argv[1], sys.argv[1] + "/.python_packages/lib/site-packages"]
-          import guard
-          import function_app
-          triggers = [
-              binding
-              for fn in function_app.app.get_functions()
-              for binding in json.loads(fn.get_function_json())["bindings"]
-              if binding["type"] == "httpTrigger"
-          ]
-          routes = sorted(t["route"] for t in triggers)
-          assert all(t["methods"] == ["POST"] for t in triggers), triggers
-          print(json.dumps({"routes": routes, "native_sha": getattr(guard, "NATIVE_READER_SHA256", None)}))
-          """
-                      out = subprocess.check_output([sys.executable, "-IBS", "-c", check_code, tmp], text=True)
-                      data = json.loads(out)
-                      assert data["routes"] == expected_routes, f"{zip_path}: routes {data['routes']} != {expected_routes}"
-                      assert data["native_sha"] == expected_fp, f"{zip_path}: native fingerprint mismatch"
-                      print(f"Verified {zip_path.name}: {len(infos)} entries, {len(data['routes'])} POST routes, 0644 perms")
-          EOF
+          az bicep lint --file deploy/main.bicep
 
   docker:
     name: Docker build & smoke test

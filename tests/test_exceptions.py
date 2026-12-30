@@ -22,7 +22,7 @@ from flask import Flask
 from approval_kit import SlowDown, Unavailable
 from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import fetch
-from authenticator import GOOGLE, OWNER, GoogleIssuer, enrollment, login, sha
+from tests.authenticator import GOOGLE, OWNER, GoogleIssuer, enrollment, login, sha
 from guard.approval import client, trust
 from guard.gmail import GmailBackend
 from guard.http import dispatch
@@ -34,9 +34,9 @@ from kit.api import decide, review, routes
 from kit.policy import Policy as KitPolicy
 from kit.store import SQLiteStore, State
 from converter import extract
-from test_policy import Fake, PAN
-from test_providers import Mailbox, SectionMailbox, sample
-from test_quota import Blob
+from tests.test_policy import Fake, PAN
+from tests.test_providers import Mailbox, SectionMailbox, sample
+from tests.test_quota import Blob
 
 ORIGIN = "https://owner.example.org"
 REQUEST = dict(start_date="2023-05-01", end_date="2023-05-12", duration_minutes=15,
