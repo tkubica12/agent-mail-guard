@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import math
 import re
 import stat
 import sys
@@ -334,6 +335,44 @@ def separated(raw, budget):
     return [["sheet", "CSV", cells, []]] if cells else []
 
 
+_OPEN_ACTION_ARITY = {
+    "Fit": 0,
+    "FitB": 0,
+    "FitH": 1,
+    "FitV": 1,
+    "FitBH": 1,
+    "FitBV": 1,
+    "XYZ": 3,
+    "FitR": 4,
+}
+
+
+def _is_passive_open_action(value):
+    from pdfminer.pdftypes import resolve1
+    from pdfminer.psparser import PSLiteral
+
+    items = resolve1(value)
+    if not isinstance(items, list) or len(items) < 2:
+        return False
+    page = resolve1(items[0])
+    if not isinstance(page, dict) or "AA" in page:
+        return False
+    page_type = resolve1(page.get("Type"))
+    if not isinstance(page_type, PSLiteral) or page_type.name != "Page":
+        return False
+    mode = resolve1(items[1])
+    if not isinstance(mode, PSLiteral):
+        return False
+    expected = _OPEN_ACTION_ARITY.get(mode.name)
+    if expected is None or len(items) - 2 != expected:
+        return False
+    for item in items[2:]:
+        param = resolve1(item)
+        if param is not None and not (type(param) in (int, float) and math.isfinite(param)):
+            return False
+    return True
+
+
 def pdf(raw, budget):
     import pdfplumber
     from pdfminer.pdfinterp import PDFPageInterpreter
@@ -347,11 +386,11 @@ def pdf(raw, budget):
             self.saw_invisible = False
 
         def do_Tr(self, mode):
-            require(type(mode) is int and mode in (0, 1, 2, 3), "unsupported")
+            require(type(mode) is int and 0 <= mode <= 7, "unsupported")
             super().do_Tr(mode)
 
         def do_TJ(self, seq):
-            if self.textstate.render == 3:
+            if self.textstate.render in (3, 7):
                 self.saw_invisible = True
                 if self.skip_invisible:
                     return
@@ -361,8 +400,10 @@ def pdf(raw, budget):
     blocks = []
     with pdfplumber.open(io.BytesIO(raw)) as doc:
         require(not doc.doc.encryption, "encrypted")
-        require(not {"OpenAction", "AA", "Collection", "AF", "EmbeddedFiles", "JavaScript"}.intersection(doc.doc.catalog),
+        require(not {"AA", "Collection", "AF", "EmbeddedFiles", "JavaScript"}.intersection(doc.doc.catalog),
                 "unsupported")
+        if "OpenAction" in doc.doc.catalog:
+            require(_is_passive_open_action(doc.doc.catalog["OpenAction"]), "unsupported")
         require(not zipfile.is_zipfile(io.BytesIO(raw)), "unsupported")
         if "Names" in doc.doc.catalog:
             require(not {"EmbeddedFiles", "JavaScript"}.intersection(dict_value(doc.doc.catalog["Names"])), "unsupported")
@@ -378,7 +419,7 @@ def pdf(raw, budget):
                                   and 0 <= obj["x0"] < page.width and 0 <= obj["top"] < page.height)
             text = visible.extract_text().strip()
             if not text and interpreter.saw_invisible:
-                # Pure OCR scan layer (no visible Tr=0/1/2 text on page); full guard screening still applies.
+                # Pure OCR scan layer (no visible Tr=0/1/2/4/5/6 text on page); full guard screening still applies.
                 page.flush_cache()
                 ocr_device = PDFPageAggregatorWithMarkedContent(doc.rsrcmgr, pageno=page.page_number)
                 VisibleText(doc.rsrcmgr, ocr_device, skip_invisible=False).process_page(page.page_obj)

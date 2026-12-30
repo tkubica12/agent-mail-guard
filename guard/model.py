@@ -11,6 +11,10 @@ class NotFound(LookupError):
     """Message disappeared or mailbox generation changed."""
 
 
+class RateLimited(Exception):
+    """Mail provider rate limited the request."""
+
+
 class StaleCursor(Exception):
     """An incremental window cannot be resumed safely."""
 

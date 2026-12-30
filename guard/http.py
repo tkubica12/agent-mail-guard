@@ -10,7 +10,7 @@ from approval_kit import Busy, SlowDown, Unavailable
 
 from . import documents, exceptions
 from .approval import Collection, NotConfigured, PollUnavailable, ReevaluationUnavailable
-from .model import NotFound, StaleCursor, SyncUnavailable, UserError
+from .model import NotFound, RateLimited, StaleCursor, SyncUnavailable, UserError
 from .quota import Exceeded, configured_quota
 from .service import Policy, configured
 
@@ -22,6 +22,11 @@ HISTORY = (
     "exception_read",
     "exception_attachment_preview",
     "revoke_exception",
+)
+ARCHIVE_READ = (
+    "exception_search",
+    "exception_read",
+    "exception_attachment_preview",
 )
 ROUTES = {
     "policy": set(),
@@ -121,7 +126,7 @@ def _dispatch(operation, raw, caller, local_id, collection):
     commit = None
     try:
         if historical or original:
-            service = configured(allow_retries=False)
+            service = configured(allow_retries=operation in ARCHIVE_READ)
             result, expires, commit = exceptions.handle(service, operation, args, caller, local_id, collection)
         else:
             if not batch:
@@ -144,6 +149,8 @@ def _dispatch(operation, raw, caller, local_id, collection):
         return 409, {"error": "Another request is active. Wait for it to finish."}
     except SlowDown:
         return 429, {"error": "Request rate limited. Wait before retrying."}
+    except RateLimited:
+        return 429, {"error": "Mail provider rate limited. Wait before retrying."}
     except PollUnavailable:
         return 503, {"error": "approval_poll_unavailable"}
     except ReevaluationUnavailable:

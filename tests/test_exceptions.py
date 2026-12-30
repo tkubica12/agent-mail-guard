@@ -1,3 +1,4 @@
+import base64
 import errno
 import io
 import json
@@ -14,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from flask import Flask
 
@@ -1101,27 +1102,192 @@ class Historical(unittest.TestCase):
             self.assertEqual(read["body"], "Hotel")
             self.assertEqual(call.call_args_list[1].args, ("gmail_GetEmail", {"id": "abc"}))
 
-    def test_gmail_archive_search_disables_retries_and_distinguishes_empty_from_failure(self):
-        self.env.update(MAIL_BACKEND="gmail", GMAIL_GATEWAY_MCP_URL="https://gateway.example.org/mcp")
+    def test_gmail_archive_read_ops_retry_and_map_exhausted_429(self):
+        self.env.update(MAIL_BACKEND="gmail", MAIL_ATTACHMENT_PREVIEWS="true",
+                        GMAIL_GATEWAY_MCP_URL="https://gateway.example.org/mcp")
         self.enterContext(patch("guard.http.configured", configured))
-        grant = self.open_lease(max_searches=5)
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        grant = self.open_lease(max_searches=10, max_reads=5, max_previews=5)
         gid = grant["grant_id"]
         empty = {"structuredContent": {"Emails": []}}
-        failure = 502, {"error": "Mail service unavailable."}
-        limited = {"isError": True, "content": [{"text": "Too many requests"}]}
+        msg = dict(Id="m1", Subject="Faktura", DateTimeReceived="2023-05-06T10:00:00Z", Body="Objednávka 42",
+                   HasAttachments=True, Attachments=[dict(Name="ceny.csv", ContentType="text/csv",
+                                                          Size=len(CSV), ContentBytes=base64.b64encode(CSV).decode())])
+        msg_reply = {"structuredContent": msg}
+        search_reply = {"structuredContent": {"Emails": [msg]}}
+        limited = {"isError": True, "content": [{"text": "Too many requests sent to the Gmail API (private)"}]}
+        http_429 = lambda: HTTPError("https://gateway.example.org/mcp", 429, "Too Many Requests (private)", {}, None)
+        http_503 = lambda: HTTPError("https://gateway.example.org/mcp", 503, "Service Unavailable (private)", {}, None)
+        rate_limited_response = 429, {"error": "Mail provider rate limited. Wait before retrying."}
+        unavailable_response = 502, {"error": "Mail service unavailable."}
+
         with patch("guard.gmail.time.sleep") as sleep:
+            # Empty archive search still returns 200 with 0 emails.
             with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, empty]):
                 code, res = post("exception_search", grant_id=gid, query="Pobyt")
                 self.assertEqual((code, res["count"], res["emails"]), (200, 0, []))
-            for reply in (TimeoutError("private"), limited):
-                with self.subTest(reply=reply), \
-                        patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, reply]) as send:
-                    self.assertEqual(post("exception_search", grant_id=gid, query="Pobyt"), failure)
+
+            # Transient "Too many requests" and HTTP 429 recover via backoff on exception_search.
+            for fault in (limited, http_429()):
+                sleep.reset_mock()
+                with self.subTest(op="exception_search", transient=type(fault).__name__), \
+                        patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, fault, search_reply]) as send:
+                    code, res = post("exception_search", grant_id=gid, query="Faktura")
+                    self.assertEqual((code, res["count"]), (200, 1))
+                    self.assertEqual([c.args[0] for c in send.call_args_list],
+                                     ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+                    sleep.assert_called_once_with(2)
+
+            # Transient 503 / TimeoutError restarts MCP session and recovers on exception_search.
+            for fault in (http_503(), TimeoutError("private")):
+                with self.subTest(op="exception_search", restart=type(fault).__name__), \
+                        patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, fault, {}, None, empty]) as send:
+                    code, res = post("exception_search", grant_id=gid, query="Faktura")
+                    self.assertEqual((code, res["count"]), (200, 0))
+                    self.assertEqual([c.args[0] for c in send.call_args_list],
+                                     ["initialize", "notifications/initialized", "tools/call",
+                                      "initialize", "notifications/initialized", "tools/call"])
+
+            # Exhausted "Too many requests" / HTTP 429 sleeps (2, 5, 10) and returns HTTP 429 without leaking text.
+            for faults in ([limited] * 4, [http_429(), http_429(), http_429(), http_429()]):
+                sleep.reset_mock()
+                with self.subTest(op="exception_search", exhausted=type(faults[0]).__name__), \
+                        patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, *faults]):
+                    code, body = post("exception_search", grant_id=gid, query="Faktura")
+                    self.assertEqual((code, body), rate_limited_response)
+                    self.assertNotIn("private", str(body))
+                    self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10])
+
+            # Exhausted TimeoutError still returns HTTP 502.
+            with patch("guard.gmail.GatewayClient._post",
+                       side_effect=[{}, None, TimeoutError("private"), {}, None, TimeoutError("private")]), \
+                    self.assertLogs(level="ERROR") as logs:
+                self.assertEqual(post("exception_search", grant_id=gid, query="Faktura"), unavailable_response)
+                self.assertNotIn("private", str(logs.output))
+
+            # exception_read recovers from transient "Too many requests" and maps exhausted 429 to HTTP 429.
+            sleep.reset_mock()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, limited, msg_reply]):
+                code, read = post("exception_read", grant_id=gid, message_id="m1")
+                self.assertEqual((code, read["body"]), (200, "Objednávka 42"))
+                sleep.assert_called_once_with(2)
+            att_id = read["attachments"][0]["attachment_id"]
+
+            sleep.reset_mock()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, limited, limited, limited, limited]):
+                self.assertEqual(post("exception_read", grant_id=gid, message_id="m1"), rate_limited_response)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10])
+
+            # exception_attachment_preview recovers from transient 429 and maps exhausted 429 to HTTP 429.
+            sleep.reset_mock()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, http_429(), msg_reply]):
+                code, prev = post("exception_attachment_preview", grant_id=gid, message_id="m1", attachment_id=att_id)
+                self.assertEqual((code, prev["status"]), (200, "ok"))
+                self.assertIn("Čaj", str(prev["sheets"]))
+                sleep.assert_called_once_with(2)
+
+            sleep.reset_mock()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, http_429(), http_429(), http_429(), http_429()]):
+                self.assertEqual(post("exception_attachment_preview", grant_id=gid, message_id="m1", attachment_id=att_id),
+                                 rate_limited_response)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10])
+
+            # Normal search also maps exhausted 429 to HTTP 429 and still retries transient TimeoutError.
+            sleep.reset_mock()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, limited, limited, limited, limited]):
+                self.assertEqual(post("search"), rate_limited_response)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10])
+        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, TimeoutError(), {}, None, empty]):
+            self.assertEqual(post("search")[0], 200)
+
+    def test_approval_operations_preserve_allow_retries_false(self):
+        self.env.update(MAIL_BACKEND="gmail", MAIL_ATTACHMENT_PREVIEWS="true", MAIL_ATTACHMENT_ORIGINALS="true",
+                        GMAIL_GATEWAY_MCP_URL="https://gateway.example.org/mcp")
+        self.enterContext(patch("guard.documents.convert", side_effect=parsed))
+        seen = []
+
+        def record_configured(*, allow_retries=True):
+            seen.append(allow_retries)
+            return configured(allow_retries=allow_retries)
+
+        self.enterContext(patch("guard.http.configured", side_effect=record_configured))
+        recent_date = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        recent_msg = dict(Id="r1", Subject="Receipt", DateTimeReceived=recent_date, Body="Order 1", HasAttachments=True,
+                          Attachments=[dict(Name="bill.csv", ContentType="text/csv", Size=len(CSV),
+                                            ContentBytes=base64.b64encode(CSV).decode())])
+        old_msg = dict(recent_msg, Id="o1", DateTimeReceived="2023-05-06T10:00:00Z")
+        limited = {"isError": True, "content": [{"text": "Too many requests sent to the Gmail API"}]}
+
+        # Read-only archive ops pass allow_retries=True; approval and revoke ops pass allow_retries=False.
+        item = self.prepare(max_previews=2)
+        self.assertEqual(seen, [False])
+        seen.clear()
+        key = self.decide(item)
+        status, approved = post("exception_status", **key)
+        self.assertEqual((status, approved["status"]), (200, "approved"))
+        self.assertEqual(seen, [False])
+        gid = approved["grant"]["grant_id"]
+
+        seen.clear()
+        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, {"structuredContent": {"Emails": [old_msg]}}]):
+            self.assertEqual(post("exception_search", grant_id=gid, query="Receipt")[0], 200)
+        self.assertEqual(seen, [True])
+
+        seen.clear()
+        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, {"structuredContent": old_msg}]):
+            code, read = post("exception_read", grant_id=gid, message_id="o1")
+            self.assertEqual(code, 200)
+        self.assertEqual(seen, [True])
+        att_id = read["attachments"][0]["attachment_id"]
+
+        seen.clear()
+        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, {"structuredContent": old_msg}]):
+            self.assertEqual(post("exception_attachment_preview", grant_id=gid, message_id="o1", attachment_id=att_id)[0], 200)
+        self.assertEqual(seen, [True])
+
+        seen.clear()
+        self.assertEqual(post("revoke_exception", grant_id=gid)[0], 200)
+        self.assertEqual(seen, [False])
+
+        # prepare_attachment and attachment_status pass allow_retries=False and never retry on provider errors.
+        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, {"structuredContent": recent_msg}]):
+            recent_att_id = post("read", message_id="r1")[1]["attachments"][0]["attachment_id"]
+
+        with patch("guard.gmail.time.sleep") as sleep:
+            seen.clear()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, limited]) as send:
+                self.assertEqual(post("prepare_attachment", message_id="r1", attachment_id=recent_att_id),
+                                 (429, {"error": "Mail provider rate limited. Wait before retrying."}))
+                self.assertEqual([c.args[0] for c in send.call_args_list],
+                                 ["initialize", "notifications/initialized", "tools/call"])
+            self.assertEqual(seen, [False])
+
+            seen.clear()
+            with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, TimeoutError("private")]) as send, \
+                    self.assertLogs(level="ERROR"):
+                self.assertEqual(post("prepare_attachment", message_id="r1", attachment_id=recent_att_id),
+                                 (502, {"error": "Mail service unavailable."}))
+                self.assertEqual([c.args[0] for c in send.call_args_list],
+                                 ["initialize", "notifications/initialized", "tools/call"])
+            self.assertEqual(seen, [False])
+
+            # Approved attachment_status also keeps allow_retries=False when fetching original from Gmail.
+            for fault, expected_code in ((limited, 429), (TimeoutError("private"), 502)):
+                with self.subTest(op="attachment_status", expected_code=expected_code):
+                    with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, {"structuredContent": recent_msg}]):
+                        code, req = post("prepare_attachment", message_id="r1", attachment_id=recent_att_id)
+                        self.assertEqual((code, req["status"]), (200, "pending"))
+                    att_key = self.decide(req)
+                    seen.clear()
+                    with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, fault]) as send, \
+                            patch("guard.http.logging.error"):
+                        code, res = post("attachment_status", **att_key)
+                    self.assertEqual(code, expected_code)
+                    self.assertNotIn("content_base64", str(res))
+                    self.assertEqual(seen, [False])
                     self.assertEqual([c.args[0] for c in send.call_args_list],
                                      ["initialize", "notifications/initialized", "tools/call"])
             sleep.assert_not_called()
-        with patch("guard.gmail.GatewayClient._post", side_effect=[{}, None, TimeoutError(), {}, None, empty]):
-            self.assertEqual(post("search")[0], 200)
 
     def test_policy_drift_storage_failure_and_revoke_all(self):
         self.kit.enroll()

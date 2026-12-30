@@ -75,7 +75,7 @@ def workbook():
           </sheetData><mergeCells><mergeCell ref="A2:C2"/></mergeCells></worksheet>'''})
 
 
-def pdf(*pages, catalog_extra="", page_extra="", raw_streams=None):
+def pdf(*pages, catalog_extra="", page_extra="", raw_streams=None, extra_objects=()):
     stream_bodies = raw_streams if raw_streams is not None else [f"BT /F1 12 Tf 32 700 Td ({text}) Tj ET" for text in pages]
     objects = [f"<< /Type /Catalog /Pages 2 0 R {catalog_extra} >>",
                "<< /Type /Pages /Count %d /Kids [%s] >>" % (
@@ -85,6 +85,7 @@ def pdf(*pages, catalog_extra="", page_extra="", raw_streams=None):
         objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] "
                        "/Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R %s >>" % (5 + 2*i, page_extra))
         objects.append(f"<< /Length {len(body)} >>\nstream\n{body}\nendstream")
+    objects.extend(extra_objects)
     raw = "%PDF-1.7\n"
     xref = f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n"
     for i, obj in enumerate(objects, 1):
@@ -242,11 +243,111 @@ class Documents(unittest.TestCase):
             ("names_embedded", pdf("ok", catalog_extra="/Names << /EmbeddedFiles << /Names [] >> >>")),
             ("collection", pdf("ok", catalog_extra="/Collection << >>")),
             ("af", pdf("ok", catalog_extra="/AF []")),
-            ("tr7", pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 7 Tr (clipped) Tj ET"])),
+            ("tr8", pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 8 Tr (bad) Tj ET"])),
+            ("tr_neg", pdf(raw_streams=["BT /F1 12 Tf 32 700 Td -1 Tr (bad) Tj ET"])),
         ):
             with self.subTest(case=name):
                 res = self.preview(name + ".pdf", bad)
                 self.assertEqual(res["status"], "unsupported")
+
+    def test_passive_open_action_and_clipping_text_rendering_modes(self):
+        # Passive ISO 32000 explicit destination arrays in /OpenAction are allowed.
+        for name, cat, extra in (
+            ("fith_null", "/OpenAction [4 0 R /FitH null]", ()),
+            ("fith_int", "/OpenAction [4 0 R /FitH 792]", ()),
+            ("fith_float", "/OpenAction [4 0 R /FitH 792.5]", ()),
+            ("xyz_vals", "/OpenAction [4 0 R /XYZ 0 800 1.5]", ()),
+            ("xyz_nulls", "/OpenAction [4 0 R /XYZ null null null]", ()),
+            ("fit", "/OpenAction [4 0 R /Fit]", ()),
+            ("fitb", "/OpenAction [4 0 R /FitB]", ()),
+            ("fitv", "/OpenAction [4 0 R /FitV 0]", ()),
+            ("fitbh", "/OpenAction [4 0 R /FitBH null]", ()),
+            ("fitbv", "/OpenAction [4 0 R /FitBV 12.5]", ()),
+            ("fitr", "/OpenAction [4 0 R /FitR 0 0 600 800]", ()),
+            ("indirect_dest", "/OpenAction 6 0 R", ("[4 0 R /FitH 7 0 R]", "750.5")),
+        ):
+            with self.subTest(allowed_open_action=name):
+                res = self.preview(name + ".pdf", pdf("Predpis zaloh SVJ 2026", catalog_extra=cat, extra_objects=extra))
+                self.assertEqual(res["status"], "ok")
+                self.assertIn("Predpis zaloh SVJ 2026", res["markdown"])
+
+        # Action dictionaries, named destinations, and malformed arrays stay strictly unsupported.
+        for name, cat, extra in (
+            ("js_dict", "/OpenAction << /S /JavaScript /JS (app.alert(1)) >>", ()),
+            ("launch_dict", "/OpenAction << /S /Launch /F (cmd.exe) >>", ()),
+            ("uri_dict", "/OpenAction << /S /URI /URI (https://evil.example) >>", ()),
+            ("submit_dict", "/OpenAction << /S /SubmitForm /F (https://evil.example) >>", ()),
+            ("goto_dict", "/OpenAction << /S /GoTo /D [4 0 R /Fit] >>", ()),
+            ("gotor_dict", "/OpenAction << /S /GoToR /F (other.pdf) /D [0 /Fit] >>", ()),
+            ("named_dict", "/OpenAction << /S /Named /N /NextPage >>", ()),
+            ("indirect_action_dict", "/OpenAction 6 0 R", ("<< /S /GoTo /D [4 0 R /Fit] >>",)),
+            ("string_dest", "/OpenAction (Chapter1)", ()),
+            ("literal_dest", "/OpenAction /Chapter1", ()),
+            ("dangling_ref", "/OpenAction 99 0 R", ()),
+            ("empty_array", "/OpenAction []", ()),
+            ("short_array", "/OpenAction [4 0 R]", ()),
+            ("int_page", "/OpenAction [0 /Fit]", ()),
+            ("pages_not_page", "/OpenAction [2 0 R /Fit]", ()),
+            ("font_not_page", "/OpenAction [3 0 R /Fit]", ()),
+            ("unknown_mode", "/OpenAction [4 0 R /JavaScript]", ()),
+            ("fit_extra_arg", "/OpenAction [4 0 R /Fit 0]", ()),
+            ("fitb_extra_arg", "/OpenAction [4 0 R /FitB 0]", ()),
+            ("fith_missing_arg", "/OpenAction [4 0 R /FitH]", ()),
+            ("fith_extra_arg", "/OpenAction [4 0 R /FitH 0 1]", ()),
+            ("xyz_too_few", "/OpenAction [4 0 R /XYZ 0 0]", ()),
+            ("xyz_too_many", "/OpenAction [4 0 R /XYZ 0 0 0 0]", ()),
+            ("fitr_too_few", "/OpenAction [4 0 R /FitR 0 0 100]", ()),
+            ("bool_true_param", "/OpenAction [4 0 R /FitH true]", ()),
+            ("bool_false_param", "/OpenAction [4 0 R /FitH false]", ()),
+            ("string_param", "/OpenAction [4 0 R /FitH (abc)]", ()),
+            ("dict_param", "/OpenAction [4 0 R /XYZ 0 0 << /S /JavaScript /JS (1) >>]", ()),
+            ("list_param", "/OpenAction [4 0 R /FitH [1]]", ()),
+            ("orphan_page_with_aa", "/OpenAction [6 0 R /Fit]",
+             ("<< /Type /Page /AA << /O << /S /JavaScript /JS (1) >> >> >>",)),
+        ):
+            with self.subTest(blocked_open_action=name):
+                res = self.preview(name + ".pdf", pdf("ok", catalog_extra=cat, extra_objects=extra))
+                self.assertEqual(res["status"], "unsupported")
+
+        from pdfminer.psparser import PSLiteral
+        page_dict = {"Type": PSLiteral("Page")}
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            self.assertFalse(extract._is_passive_open_action([page_dict, PSLiteral("FitH"), bad_float]))
+
+        # Clipping visible modes Tr=4/5/6 extract visible text.
+        for mode in (4, 5, 6):
+            with self.subTest(visible_tr=mode):
+                doc_pdf = pdf(raw_streams=[f"BT /F1 12 Tf 32 700 Td {mode} Tr (Clipped visible {mode}) Tj ET"])
+                res = self.preview(f"tr{mode}.pdf", doc_pdf)
+                self.assertEqual(res["status"], "ok")
+                self.assertIn(f"Clipped visible {mode}", res["markdown"])
+
+        # Tr=7 is invisible: ignored alongside visible text, and OCR-extracted with full screening when alone.
+        mixed_tr7 = pdf(raw_streams=[
+            "BT /F1 12 Tf 32 700 Td 4 Tr (Visible clipped 400 CZK) Tj "
+            "32 680 Td 7 Tr (Hidden clipped layer secret) Tj 0 Tr ET"
+        ])
+        res = self.preview("mixed_tr7.pdf", mixed_tr7)
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("Visible clipped 400 CZK", res["markdown"])
+        self.assertNotIn("Hidden clipped layer secret", res["markdown"])
+
+        detector = Mock()
+        detector.attack.return_value = False
+        ocr_tr7 = pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 7 Tr (OCR Clip Tracking TR97381 PIN: 459133) Tj ET"])
+        res = self.preview("ocr_tr7.pdf", ocr_tr7, detector=detector)
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("TR97381", res["markdown"])
+        self.assertNotIn("459133", str(res))
+        self.assertIn("pickup_note", res)
+        detector.attack.assert_called()
+
+        ocr_tr7_reset = pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 7 Tr (Reset your password now) Tj ET"])
+        self.assertEqual(self.preview("ocr_tr7_reset.pdf", ocr_tr7_reset)["security_category"], "password_reset")
+
+        # Out-of-range Tr=8 remains strictly unsupported.
+        tr8 = pdf(raw_streams=["BT /F1 12 Tf 32 700 Td 8 Tr (Out of range) Tj ET"])
+        self.assertEqual(self.preview("tr8.pdf", tr8)["status"], "unsupported")
 
     def test_docx_external_hyperlinks_and_styles_vanish_handling(self):
         w = extract.WORD[1:-1]

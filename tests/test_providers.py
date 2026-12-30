@@ -8,11 +8,12 @@ from contextlib import nullcontext
 from email.message import EmailMessage
 from email.policy import SMTP
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from guard import azure
 from guard.gmail import GmailBackend, GatewayClient, _response
 from guard.imap import BODY, INFO, ImapBackend, ReadOnlyIMAP, _decode_id, _encode_id, _matches
-from guard.model import NotFound, UserError
+from guard.model import NotFound, RateLimited, UserError
 from guard.query import parse_query, render
 from guard.service import Guard, Policy
 
@@ -473,6 +474,61 @@ class Gateway(unittest.TestCase):
                 patch("guard.gmail.time.sleep") as sleep:
             self.assertRaises(NotFound, client.call, "gmail_GetEmail", {})
             sleep.assert_called_once_with(2)
+
+    def test_rate_limited_exhaustion_and_no_retry_mode(self):
+        too_many = dict(isError=True, content=[dict(text="Too many requests sent to the Gmail API (private)")])
+        structured = dict(content=[dict(text='{"error":"Too many requests"}')])
+        http_429 = lambda: HTTPError(self.url, 429, "Too Many Requests (private)", {}, None)
+        ok = dict(content=[dict(text='{"Id":"abc"}')])
+
+        # Exhausted "too many requests" (isError and structured JSON) sleeps (2, 5, 10) and raises RateLimited.
+        for reply in (too_many, structured):
+            with self.subTest(reply=reply):
+                client = GatewayClient(self.url, allow_retries=True)
+                with patch.object(client, "_post", side_effect=[{}, None, reply, reply, reply, reply]), \
+                        patch("guard.gmail.time.sleep") as sleep:
+                    with self.assertRaises(RateLimited) as raised:
+                        client.call("gmail_GetEmail", {"id": "abc"})
+                    self.assertEqual(raised.exception.args, ())
+                    self.assertNotIn("private", str(raised.exception))
+                    self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10])
+
+        # Transient HTTP 429 retries and recovers; exhausted HTTP 429 raises RateLimited without leaking context.
+        client = GatewayClient(self.url, allow_retries=True)
+        with patch.object(client, "_post", side_effect=[{}, None, http_429(), ok]), \
+                patch("guard.gmail.time.sleep") as sleep:
+            self.assertEqual(client.call("gmail_GetEmail", {"id": "abc"}), {"Id": "abc"})
+            sleep.assert_called_once_with(2)
+
+        client = GatewayClient(self.url, allow_retries=True)
+        with patch.object(client, "_post", side_effect=[{}, None, http_429(), http_429(), http_429(), http_429()]), \
+                patch("guard.gmail.time.sleep") as sleep:
+            with self.assertRaises(RateLimited) as raised:
+                client.call("gmail_GetEmail", {"id": "abc"})
+            self.assertEqual(raised.exception.args, ())
+            self.assertIsNone(raised.exception.__cause__)
+            self.assertTrue(raised.exception.__suppress_context__)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10])
+
+        # Non-rate-limit tool errors still fail immediately with RuntimeError.
+        client = GatewayClient(self.url, allow_retries=True)
+        with patch.object(client, "_post", side_effect=[{}, None, dict(isError=True, content=[dict(text="Internal error")])]), \
+                patch("guard.gmail.time.sleep") as sleep:
+            self.assertRaises(RuntimeError, client.call, "gmail_GetEmail", {"id": "abc"})
+            sleep.assert_not_called()
+
+        # allow_retries=False never sleeps or restarts, and maps 429/"too many requests" directly to RateLimited.
+        for fault, expected in ((too_many, RateLimited), (http_429(), RateLimited),
+                                (HTTPError(self.url, 503, "Unavailable", {}, None), RuntimeError),
+                                (TimeoutError("private"), RuntimeError)):
+            with self.subTest(allow_retries=False, expected=expected.__name__):
+                client = GatewayClient(self.url, allow_retries=False)
+                with patch.object(client, "_post", side_effect=[{}, None, fault]) as send, \
+                        patch("guard.gmail.time.sleep") as sleep:
+                    self.assertRaises(expected, client.call, "gmail_GetEmail", {"id": "abc"})
+                    self.assertEqual([c.args[0] for c in send.call_args_list],
+                                     ["initialize", "notifications/initialized", "tools/call"])
+                    sleep.assert_not_called()
 
     def test_identity_and_secret_lookup(self):
         env = {"IDENTITY_ENDPOINT": "http://127.0.0.1/identity", "IDENTITY_HEADER": "test-only"}

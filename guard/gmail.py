@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 from .azure import managed_identity_token, open_request
-from .model import Attachment, Message, NotFound, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
+from .model import Attachment, Message, NotFound, RateLimited, SearchPage, StaleCursor, SyncPage, SyncUnavailable, UserError
 from .sanitizer import redact
 from .text import html_text
 
@@ -94,6 +94,7 @@ class GatewayClient:
                     if delay is not None:
                         time.sleep(delay)
                         continue
+                    raise RateLimited() from None
                 if not can_restart or isinstance(exc, HTTPError) and exc.code not in (404, 502, 503, 504):
                     raise RuntimeError("Gateway unavailable") from None
                 can_restart, self.initialized = False, False
@@ -110,10 +111,13 @@ class GatewayClient:
                 error = str(data["error"])
             if "not found" in error.lower() or "404" in error:
                 raise NotFound()
-            delay = next(waits, None)
-            if "too many requests" not in error.lower() or delay is None:
-                raise RuntimeError("Gmail operation failed")
-            time.sleep(delay)
+            if "too many requests" in error.lower():
+                delay = next(waits, None)
+                if delay is None:
+                    raise RateLimited()
+                time.sleep(delay)
+                continue
+            raise RuntimeError("Gmail operation failed")
 
 
 def _message(data: dict, with_attachments: bool = False) -> Message:
